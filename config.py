@@ -11,13 +11,14 @@ from pydantic import BaseModel, Field
 
 from models import SearchTarget
 
-# Load environment variables from .env file
 load_dotenv()
 
 
 class TelegramConfig(BaseModel):
     bot_token: str = Field(default="")
     chat_id: str = Field(default="")
+    admin_chat_id: str = Field(default="")
+    public_access: bool = True
 
 
 class MonitoringConfig(BaseModel):
@@ -65,7 +66,7 @@ class AppConfig(BaseModel):
 
 def load_config(config_path: str = "config.yaml") -> AppConfig:
     """
-    Loads configuration from YAML file and overrides sensitive tokens from environment.
+    Loads configuration from YAML file and overrides settings from environment variables.
     """
     path = Path(config_path)
     if not path.exists():
@@ -76,16 +77,27 @@ def load_config(config_path: str = "config.yaml") -> AppConfig:
 
     config = AppConfig(**raw_data)
 
-    # Override Telegram credentials from environment if available
     env_token = os.getenv("TELEGRAM_BOT_TOKEN")
     env_chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    env_admin_id = os.getenv("TELEGRAM_ADMIN_CHAT_ID")
+    env_public = os.getenv("PUBLIC_ACCESS")
+    env_db_path = os.getenv("DATABASE_PATH")
 
     if env_token:
         config.telegram.bot_token = env_token.strip()
     if env_chat_id:
         config.telegram.chat_id = env_chat_id.strip()
+    if env_admin_id:
+        config.telegram.admin_chat_id = env_admin_id.strip()
+    elif config.telegram.chat_id and not config.telegram.admin_chat_id:
+        config.telegram.admin_chat_id = config.telegram.chat_id
 
-    # Ensure database directory exists
+    if env_public is not None:
+        config.telegram.public_access = env_public.strip().lower() not in {"0", "false", "no"}
+
+    if env_db_path and env_db_path.strip():
+        config.database.path = env_db_path.strip()
+
     db_dir = Path(config.database.path).parent
     db_dir.mkdir(parents=True, exist_ok=True)
 

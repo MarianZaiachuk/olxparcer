@@ -1,5 +1,5 @@
 """
-Main orchestrator for OLX Deal Sniper with interactive Telegram bot handlers.
+Main orchestrator for OLX Deal Sniper with public multi-user Telegram bot support.
 """
 
 import argparse
@@ -11,7 +11,6 @@ import signal
 import sys
 from datetime import datetime
 
-# Ensure UTF-8 output on Windows console
 if sys.platform == "win32":
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -20,6 +19,7 @@ if sys.platform == "win32":
         pass
 
 from aiogram import Dispatcher
+from aiogram.types import BotCommand
 
 from bot_handlers import create_bot_router
 from config import AppConfig, load_config
@@ -55,6 +55,7 @@ class DealSniper:
             chat_id=config.telegram.chat_id,
             priority_region_name=config.regions.priority_region_name,
         )
+        self.admin_chat_id = (config.telegram.admin_chat_id or config.telegram.chat_id).strip()
         self.is_running = True
         self.stop_event = asyncio.Event()
         self._cleaned_up = False
@@ -63,46 +64,75 @@ class DealSniper:
         self.bot_task: asyncio.Task | None = None
 
         if self.notifier.is_configured and self.notifier.bot and not self.dry_run:
+            allowed_chat_id = None if config.telegram.public_access else config.telegram.chat_id
             self.dp = Dispatcher()
             self.dp.include_router(
                 create_bot_router(
                     self.storage,
                     valuator=self.valuator,
-                    allowed_chat_id=config.telegram.chat_id,
+                    allowed_chat_id=allowed_chat_id,
                     targets_count=len(config.searches),
+                    targets=config.searches,
+                    admin_chat_id=self.admin_chat_id,
+                    priority_region_name=config.regions.priority_region_name,
                 )
             )
 
     async def initialize(self) -> None:
-        """Verifies components and sends startup notification."""
+        """Verifies database, registers default chat, sets bot commands, and starts polling."""
+        default_chat = self.config.telegram.chat_id.strip()
+        if default_chat:
+            try:
+                self.storage.upsert_subscriber(int(default_chat), activate=True)
+            except ValueError:
+                logger.warning(f"TELEGRAM_CHAT_ID не є числовим ID: {default_chat!r}")
+
         stats = self.storage.get_stats()
         logger.info(
-            f"База даних підключена: {stats['total_offers']} оголошень, "
-            f"{stats['total_price_drops']} зафіксованих знижень цін, "
-            f"{stats['total_favorites']} в обраному."
+            f"База даних ({self.config.database.path}): {stats['total_offers']} оголошень, "
+            f"{stats['total_price_drops']} знижень цін, "
+            f"{stats['active_subscribers']}/{stats['total_subscribers']} активних підписників."
         )
 
-        if not self.dry_run and self.notifier.is_configured:
-            # Start background bot polling for interactive buttons and commands
-            if self.dp and self.notifier.bot:
-                logger.info("🤖 Запуск інтерактивного Telegram-бота (команди /favorites, /stats, кнопки)...")
+        if not self.dry_run and self.notifier.is_configured and self.notifier.bot:
+            try:
+                await self.notifier.bot.set_my_commands(
+                    [
+                        BotCommand(command="start", description="Головне меню та підписка"),
+                        BotCommand(command="filters", description="Налаштувати категорії та регіон"),
+                        BotCommand(command="favorites", description="Мої збережені оголошення"),
+                        BotCommand(command="stats", description="Ринкова ціна по моделі"),
+                        BotCommand(command="status", description="Стан бази та моєї підписки"),
+                        BotCommand(command="pause", description="Призупинити сповіщення"),
+                        BotCommand(command="resume", description="Увімкнути сповіщення знову"),
+                        BotCommand(command="help", description="Довідка по командах"),
+                    ]
+                )
+            except Exception as cmd_err:  # noqa: BLE001
+                logger.warning(f"Не вдалося оновити меню команд Telegram: {cmd_err}")
+
+            if self.dp:
+                logger.info("🤖 Запуск публічного Telegram-бота (polling)...")
                 self.bot_task = asyncio.create_task(
                     self.dp.start_polling(self.notifier.bot, handle_signals=False)
                 )
 
-            targets_count = len(self.config.searches)
-            await self.notifier.send_system_message(
-                f"🚀 <b>OLX Deal Sniper запущено!</b>\n"
-                f"🎯 Активних пошуків: <b>{targets_count}</b>\n"
-                f"⏱ Інтервал опитування: <b>{self.config.monitoring.check_interval_seconds}s (±{self.config.monitoring.jitter_seconds}s)</b>\n"
-                f"📍 Пріоритет: <b>{self.config.regions.priority_region_name} (обл. ID {self.config.regions.priority_region_id})</b>\n\n"
-                f"💡 <i>Використовуйте /favorites для перегляду збережених угод або /stats для аналізу цін.</i>"
-            )
+            if self.admin_chat_id:
+                targets_count = len(self.config.searches)
+                access_label = "Відкритий (/start)" if self.config.telegram.public_access else "Приватний"
+                await self.notifier.send_system_message(
+                    f"🚀 <b>OLX Deal Sniper запущено!</b>\n"
+                    f"🎯 Активних пошуків: <b>{targets_count}</b>\n"
+                    f"👥 Режим доступу: <b>{access_label}</b> ({stats['active_subscribers']} активних)\n"
+                    f"⏱ Інтервал опитування: <b>{self.config.monitoring.check_interval_seconds}s (±{self.config.monitoring.jitter_seconds}s)</b>\n"
+                    f"📍 Пріоритетний регіон: <b>{self.config.regions.priority_region_name}</b>",
+                    chat_id=self.admin_chat_id,
+                )
 
     async def check_target(self, target, is_first_run: bool) -> int:
         """
-        Polls a single search target, applies filters, updates DB, and sends alerts.
-        Returns the number of notifications sent.
+        Polls a single search target, applies filters, updates DB, and broadcasts alerts to matching subscribers.
+        Returns total messages sent across subscribers.
         """
         logger.info(f"🔎 Перевірка категорії: '{target.name}'...")
         offers = await self.scraper.fetch_offers(
@@ -113,25 +143,19 @@ class DealSniper:
         notifications_sent = 0
 
         for offer in offers:
-            # 1. Apply filter rules (stop words, whitelist, prices)
             passes, reason = self.deal_filter.evaluate(offer, target)
             if not passes:
                 logger.debug(f"Пропуск ID {offer.id} ('{offer.title}'): {reason}")
                 continue
 
-            # 2. Check storage for duplicates or price drops
             is_new, _old_price = self.storage.check_and_update(offer)
 
-            # Cold start logic: skip sending flood on startup if configured
             if is_first_run and not self.config.monitoring.notify_on_startup:
                 continue
 
-            # 3. Notify if new offer or price dropped
             if is_new or offer.is_price_drop:
-                # Run market valuation and liquidity estimation
                 self.valuator.evaluate(offer)
 
-                # Skip offers priced above market if configured
                 if (
                     self.config.filtering.skip_above_market
                     and offer.market_price is not None
@@ -152,11 +176,20 @@ class DealSniper:
                 )
 
                 if not self.dry_run:
-                    sent = await self.notifier.send_deal_notification(offer, target.name)
-                    if sent:
-                        notifications_sent += 1
-                        # Small delay between multiple Telegram messages to avoid flood
-                        await asyncio.sleep(1.0)
+                    active_subs = self.storage.get_active_subscribers()
+                    matching_subs = [
+                        sub
+                        for sub in active_subs
+                        if self.storage.subscriber_matches_offer(sub, offer, target.name)
+                    ]
+                    if matching_subs:
+                        sent = await self.notifier.broadcast_deal(
+                            offer,
+                            target.name,
+                            matching_subs,
+                            on_blocked=lambda cid: self.storage.set_subscriber_active(cid, False),
+                        )
+                        notifications_sent += sent
                 else:
                     logger.info("[DRY-RUN] Сповіщення не відправлено (увімкнено сухий запуск).")
 
@@ -172,7 +205,6 @@ class DealSniper:
             except Exception as e:  # noqa: BLE001
                 logger.error(f"Помилка при перевірці цілі '{target.name}': {e}")
 
-            # Gentle delay between different target queries
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=2.0)
                 break
@@ -198,7 +230,6 @@ class DealSniper:
                     logger.info("Параметр --once активний: завершення роботи після першого циклу.")
                     break
 
-                # Calculate sleep with random jitter
                 base_interval = self.config.monitoring.check_interval_seconds
                 jitter = self.config.monitoring.jitter_seconds
                 actual_sleep = max(5.0, base_interval + random.uniform(-jitter, jitter))
@@ -206,9 +237,9 @@ class DealSniper:
                 logger.info(f"💤 Наступна перевірка через {actual_sleep:.1f} сек...")
                 try:
                     await asyncio.wait_for(self.stop_event.wait(), timeout=actual_sleep)
-                    break  # Stop event was triggered
+                    break
                 except TimeoutError:
-                    pass   # Normal timeout elapsed, continue next cycle
+                    pass
 
             except asyncio.CancelledError:
                 break
@@ -267,7 +298,6 @@ def main():
         sniper.is_running = False
         sniper.stop_event.set()
 
-    # Cross-platform signal handling
     try:
         loop.add_signal_handler(signal.SIGINT, shutdown)
         loop.add_signal_handler(signal.SIGTERM, shutdown)

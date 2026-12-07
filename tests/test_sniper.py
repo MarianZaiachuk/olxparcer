@@ -1,11 +1,15 @@
 """
-Unit tests for OLX Deal Sniper components.
+Unit and integration tests for OLX Deal Sniper components.
 """
 
+import sqlite3
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from bot_handlers import is_chat_authorized, parse_offer_id
+from config import load_config
 from filter import DealFilter
 from models import Offer, SearchTarget
 from notifier import TelegramNotifier
@@ -23,7 +27,6 @@ def test_offer_price_drop_calculation():
         is_price_drop=True,
         old_price=35000,
     )
-    # (35000 - 30000) / 35000 = 14.28% -> 14.3%
     assert offer.price_drop_percent == 14.3
 
 
@@ -31,18 +34,15 @@ def test_filter_price_range():
     flt = DealFilter(global_stop_words=["дефект"])
     target = SearchTarget(name="Test", min_price=10000, max_price=20000)
 
-    # Valid price
     offer_ok = Offer(id=1, title="iPhone 13", url="url", price=15000)
     passes, _ = flt.evaluate(offer_ok, target)
     assert passes is True
 
-    # Too cheap
     offer_cheap = Offer(id=2, title="iPhone 13", url="url", price=5000)
     passes, reason = flt.evaluate(offer_cheap, target)
     assert passes is False
     assert "нижча за мінімум" in reason
 
-    # Too expensive
     offer_exp = Offer(id=3, title="iPhone 13", url="url", price=25000)
     passes, reason = flt.evaluate(offer_exp, target)
     assert passes is False
@@ -53,19 +53,16 @@ def test_filter_stop_words():
     flt = DealFilter(global_stop_words=["на запчастини", "дефект"])
     target = SearchTarget(name="Test", stop_words=["чохол", "коробка"])
 
-    # Global stop-word
     offer_bad_global = Offer(id=1, title="iPhone 14 на запчастини", url="url", price=15000)
     passes, reason = flt.evaluate(offer_bad_global, target)
     assert passes is False
     assert "Знайдено стоп-слово: 'на запчастини'" in reason
 
-    # Target specific stop-word
     offer_bad_target = Offer(id=2, title="Оригінальний чохол iPhone 14", url="url", price=15000)
     passes, reason = flt.evaluate(offer_bad_target, target)
     assert passes is False
     assert "Знайдено стоп-слово: 'чохол'" in reason
 
-    # Clean title
     offer_clean = Offer(id=3, title="iPhone 14 128GB Neverlock", url="url", price=15000)
     passes, _ = flt.evaluate(offer_clean, target)
     assert passes is True
@@ -94,7 +91,6 @@ def test_filter_local_priority_tagging():
     )
     target = SearchTarget(name="Test")
 
-    # Local by region_id
     offer_by_id = Offer(
         id=1,
         title="iPhone 13",
@@ -106,7 +102,6 @@ def test_filter_local_priority_tagging():
     flt.evaluate(offer_by_id, target)
     assert offer_by_id.is_local is True
 
-    # Local by town name (e.g. Kalush)
     offer_by_town = Offer(
         id=2,
         title="iPhone 13",
@@ -118,7 +113,6 @@ def test_filter_local_priority_tagging():
     flt.evaluate(offer_by_town, target)
     assert offer_by_town.is_local is True
 
-    # Non-local (Kyiv)
     offer_kyiv = Offer(
         id=3,
         title="iPhone 13",
@@ -145,17 +139,14 @@ def test_storage_deduplication_and_price_drops():
             region="Івано-Франківська область",
         )
 
-        # 1. First time seeing offer
         is_new, old_price = storage.check_and_update(offer)
         assert is_new is True
         assert old_price is None
 
-        # 2. Second time seeing same offer with same price
         is_new_2, old_price_2 = storage.check_and_update(offer)
         assert is_new_2 is False
         assert old_price_2 is None
 
-        # 3. Third time seeing offer with LOWER price (price drop!)
         offer.price = 18000
         is_new_3, old_price_3 = storage.check_and_update(offer)
         assert is_new_3 is False
@@ -163,7 +154,6 @@ def test_storage_deduplication_and_price_drops():
         assert offer.is_price_drop is True
         assert offer.old_price == 20000
 
-        # Verify stats
         stats = storage.get_stats()
         assert stats["total_offers"] == 1
         assert stats["total_price_drops"] == 1
@@ -183,23 +173,19 @@ def test_storage_favorites():
         )
         storage.check_and_update(offer)
 
-        # Add to favorites
         ok, msg = storage.add_favorite(505)
         assert ok is True
         assert "успішно" in msg
 
-        # Try adding again (duplicate prevention)
         ok2, msg2 = storage.add_favorite(505)
         assert ok2 is False
         assert "вже є" in msg2
 
-        # List favorites
         favs = storage.get_favorites()
         assert len(favs) == 1
         assert favs[0]["offer_id"] == 505
         assert favs[0]["price"] == 15000
 
-        # Remove favorite
         removed = storage.remove_favorite(505)
         assert removed is True
         assert len(storage.get_favorites()) == 0
@@ -215,7 +201,7 @@ def test_storage_market_statistics():
             Offer(id=2, title="iPhone 14 128GB Black", url="u2", price=22000),
             Offer(id=3, title="iPhone 14 256GB White", url="u3", price=25000),
             Offer(id=4, title="iPhone 14 Pro 128GB", url="u4", price=28000),
-            Offer(id=5, title="iPhone 13 128GB", url="u5", price=16000),  # Not matching '14'
+            Offer(id=5, title="iPhone 13 128GB", url="u5", price=16000),
         ]
         for o in offers:
             storage.check_and_update(o)
@@ -253,12 +239,10 @@ def test_deal_valuator():
         storage = Storage(db_path)
         valuator = DealValuator(storage)
 
-        # 1. Test liquidity estimation
         score, label = valuator.estimate_liquidity("Apple iPhone 14 Pro 128GB")
         assert score >= 9.0
         assert "Дуже висока" in label
 
-        # 2. Add sample market data
         offers = [
             Offer(id=1, title="iPhone 14 128GB Blue", url="u1", price=24000),
             Offer(id=2, title="iPhone 14 128GB Black", url="u2", price=25000),
@@ -267,7 +251,6 @@ def test_deal_valuator():
         for o in offers:
             storage.check_and_update(o)
 
-        # 3. New cheap offer
         deal_offer = Offer(id=99, title="iPhone 14 128GB Red", url="u99", price=20000)
         valuation = valuator.evaluate(deal_offer)
 
@@ -278,7 +261,6 @@ def test_deal_valuator():
         assert valuation.estimated_profit == 3500
         assert "ТОП ПРОПОЗИЦІЯ" in valuation.verdict
 
-        # 4. Overpriced offer (above market price)
         expensive_offer = Offer(id=100, title="iPhone 14 128GB Gold", url="u100", price=29000)
         exp_val = valuator.evaluate(expensive_offer)
         assert exp_val is not None
@@ -349,6 +331,7 @@ def test_bot_auth_and_callback_parsing():
     assert is_chat_authorized(12345, "12345") is True
     assert is_chat_authorized(99999, "12345") is False
     assert is_chat_authorized(99999, "") is True
+    assert is_chat_authorized(99999, None) is True
     assert is_chat_authorized(None, "12345") is False
 
     assert parse_offer_id("fav:4201") == 4201
@@ -357,3 +340,143 @@ def test_bot_auth_and_callback_parsing():
     assert parse_offer_id("invalid") is None
     assert parse_offer_id(None) is None
 
+
+def test_storage_subscriber_lifecycle_and_filters():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        storage = Storage(str(Path(tmpdir) / "test_subs.db"))
+        all_targets = ["iPhone", "MacBook", "PS5"]
+
+        sub1, is_new = storage.upsert_subscriber(1001, username="alice", first_name="Alice")
+        assert is_new is True
+        assert sub1["is_active"] is True
+
+        sub2, is_new2 = storage.upsert_subscriber(2002, username="bob", first_name="Bob")
+        assert is_new2 is True
+        assert len(storage.get_active_subscribers()) == 2
+
+        local_state = storage.toggle_subscriber_local_only(1001)
+        assert local_state is True
+        storage.set_subscriber_min_discount(1001, 10.0)
+        remaining = storage.toggle_subscriber_target(1001, "PS5", all_targets)
+        assert remaining == ["iPhone", "MacBook"]
+
+        sub1 = storage.get_subscriber(1001)
+        local_deal = Offer(
+            id=11, title="iPhone 15", url="u", price=20000, is_local=True, discount_pct=15.0
+        )
+        remote_deal = Offer(
+            id=12, title="iPhone 15", url="u", price=20000, is_local=False, discount_pct=20.0
+        )
+        low_disc = Offer(
+            id=13, title="iPhone 15", url="u", price=24000, is_local=True, discount_pct=4.0
+        )
+
+        assert storage.subscriber_matches_offer(sub1, local_deal, "iPhone") is True
+        assert storage.subscriber_matches_offer(sub1, remote_deal, "iPhone") is False
+        assert storage.subscriber_matches_offer(sub1, low_disc, "iPhone") is False
+        assert storage.subscriber_matches_offer(sub1, local_deal, "PS5") is False
+        assert storage.subscriber_matches_offer(sub2, remote_deal, "PS5") is True
+
+        storage.set_subscriber_active(2002, False)
+        assert len(storage.get_active_subscribers()) == 1
+
+
+def test_storage_per_user_favorites_isolation_and_migration():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = str(Path(tmpdir) / "legacy.db")
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE seen_offers (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                price INTEGER,
+                currency TEXT,
+                url TEXT,
+                city TEXT,
+                region TEXT,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            );
+            CREATE TABLE price_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                offer_id INTEGER NOT NULL,
+                old_price INTEGER NOT NULL,
+                new_price INTEGER NOT NULL,
+                changed_at TEXT NOT NULL
+            );
+            CREATE TABLE favorites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                offer_id INTEGER UNIQUE NOT NULL,
+                title TEXT NOT NULL,
+                price INTEGER,
+                currency TEXT,
+                url TEXT NOT NULL,
+                city TEXT,
+                added_at TEXT NOT NULL
+            );
+            INSERT INTO seen_offers VALUES (700, 'MacBook Pro M2', 42000, 'UAH', 'https://olx.ua/700', 'Київ', 'Київська область', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO favorites (offer_id, title, price, currency, url, city, added_at)
+            VALUES (700, 'MacBook Pro M2', 42000, 'UAH', 'https://olx.ua/700', 'Київ', '2026-01-01T00:00:00Z');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        storage = Storage(db_path)
+        legacy_favs = storage.get_favorites(chat_id=0)
+        assert len(legacy_favs) == 1
+
+        ok_a, _ = storage.add_favorite(700, chat_id=111)
+        ok_b, _ = storage.add_favorite(700, chat_id=222)
+        assert ok_a is True
+        assert ok_b is True
+        assert len(storage.get_favorites(chat_id=111)) == 1
+        assert len(storage.get_favorites(chat_id=222)) == 1
+
+        storage.remove_favorite(700, chat_id=111)
+        assert len(storage.get_favorites(chat_id=111)) == 0
+        assert len(storage.get_favorites(chat_id=222)) == 1
+
+
+@pytest.mark.asyncio
+async def test_notifier_broadcast_deactivates_blocked_users(monkeypatch: pytest.MonkeyPatch):
+    notifier = TelegramNotifier(bot_token="123456:fake_token", chat_id="")
+    offer = Offer(id=88, title="iPhone 14", url="https://olx.ua/88", price=19000)
+
+    async def fake_send(chat_id, off, target_name):
+        del off, target_name
+        return "blocked" if chat_id == 222 else "sent"
+
+    monkeypatch.setattr(notifier, "send_deal_to_chat", fake_send)
+
+    blocked_ids: list[int] = []
+    subs = [{"chat_id": 111}, {"chat_id": 222}, {"chat_id": 333}]
+    sent = await notifier.broadcast_deal(
+        offer,
+        "iPhone",
+        subs,
+        on_blocked=lambda cid: blocked_ids.append(cid),
+    )
+    assert sent == 2
+    assert blocked_ids == [222]
+    await notifier.close()
+
+
+def test_config_env_overrides(monkeypatch: pytest.MonkeyPatch):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg_file = Path(tmpdir) / "config.yaml"
+        cfg_file.write_text("telegram:\n  bot_token: ''\n", encoding="utf-8")
+        db_target = str(Path(tmpdir) / "custom" / "bot.db")
+
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok-test")
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
+        monkeypatch.setenv("TELEGRAM_ADMIN_CHAT_ID", "999")
+        monkeypatch.setenv("PUBLIC_ACCESS", "false")
+        monkeypatch.setenv("DATABASE_PATH", db_target)
+
+        cfg = load_config(str(cfg_file))
+        assert cfg.telegram.bot_token == "tok-test"
+        assert cfg.telegram.admin_chat_id == "999"
+        assert cfg.telegram.public_access is False
+        assert cfg.database.path == db_target

@@ -1,7 +1,10 @@
 """
-SQLite storage for tracking seen ads, price drop history, favorites, and market analytics.
+SQLite storage for tracking seen ads, price drop history, per-user favorites, subscribers, and market analytics.
 """
 
+from __future__ import annotations
+
+import json
 import sqlite3
 import statistics
 from collections.abc import Generator
@@ -63,26 +66,253 @@ class Storage:
             )
             cursor.execute(
                 """
-                CREATE TABLE IF NOT EXISTS favorites (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    offer_id INTEGER UNIQUE NOT NULL,
-                    title TEXT NOT NULL,
-                    price INTEGER,
-                    currency TEXT,
-                    url TEXT NOT NULL,
-                    city TEXT,
-                    added_at TEXT NOT NULL,
-                    FOREIGN KEY (offer_id) REFERENCES seen_offers(id)
+                CREATE TABLE IF NOT EXISTS subscribers (
+                    chat_id INTEGER PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    local_only INTEGER NOT NULL DEFAULT 0,
+                    min_discount REAL NOT NULL DEFAULT 0.0,
+                    selected_targets TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 )
                 """
             )
+
+            cursor.execute("PRAGMA table_info(favorites)")
+            fav_columns = {row["name"] for row in cursor.fetchall()}
+            if not fav_columns:
+                cursor.execute(
+                    """
+                    CREATE TABLE favorites (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        chat_id INTEGER NOT NULL DEFAULT 0,
+                        offer_id INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        price INTEGER,
+                        currency TEXT,
+                        url TEXT NOT NULL,
+                        city TEXT,
+                        added_at TEXT NOT NULL,
+                        UNIQUE(chat_id, offer_id),
+                        FOREIGN KEY (offer_id) REFERENCES seen_offers(id)
+                    )
+                    """
+                )
+            elif "chat_id" not in fav_columns:
+                cursor.execute("ALTER TABLE favorites RENAME TO favorites_legacy")
+                cursor.execute(
+                    """
+                    CREATE TABLE favorites (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        chat_id INTEGER NOT NULL DEFAULT 0,
+                        offer_id INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        price INTEGER,
+                        currency TEXT,
+                        url TEXT NOT NULL,
+                        city TEXT,
+                        added_at TEXT NOT NULL,
+                        UNIQUE(chat_id, offer_id),
+                        FOREIGN KEY (offer_id) REFERENCES seen_offers(id)
+                    )
+                    """
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO favorites (chat_id, offer_id, title, price, currency, url, city, added_at)
+                    SELECT 0, offer_id, title, price, currency, url, city, added_at
+                    FROM favorites_legacy
+                    """
+                )
+                cursor.execute("DROP TABLE favorites_legacy")
+
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_price_history_offer_id ON price_history(offer_id)"
             )
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_favorites_offer_id ON favorites(offer_id)"
             )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_favorites_chat_id ON favorites(chat_id)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_subscribers_active ON subscribers(is_active)"
+            )
             conn.commit()
+
+    def _row_to_subscriber(self, row: sqlite3.Row) -> dict:
+        raw_targets = row["selected_targets"]
+        selected_targets = json.loads(raw_targets) if raw_targets else None
+        return {
+            "chat_id": int(row["chat_id"]),
+            "username": row["username"],
+            "first_name": row["first_name"],
+            "is_active": bool(row["is_active"]),
+            "local_only": bool(row["local_only"]),
+            "min_discount": float(row["min_discount"] or 0.0),
+            "selected_targets": selected_targets,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def upsert_subscriber(
+        self,
+        chat_id: int,
+        username: str | None = None,
+        first_name: str | None = None,
+        activate: bool = True,
+    ) -> tuple[dict, bool]:
+        """Creates or updates a subscriber. Returns (subscriber_dict, is_new)."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM subscribers WHERE chat_id = ?", (chat_id,))
+            existing = cursor.fetchone()
+            if existing is None:
+                is_active = 1 if activate else 0
+                cursor.execute(
+                    """
+                    INSERT INTO subscribers (
+                        chat_id, username, first_name, is_active, local_only, min_discount,
+                        selected_targets, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 0, 0.0, NULL, ?, ?)
+                    """,
+                    (chat_id, username, first_name, is_active, now_iso, now_iso),
+                )
+                conn.commit()
+                cursor.execute("SELECT * FROM subscribers WHERE chat_id = ?", (chat_id,))
+                return self._row_to_subscriber(cursor.fetchone()), True
+
+            next_active = 1 if activate else existing["is_active"]
+            cursor.execute(
+                """
+                UPDATE subscribers
+                SET username = COALESCE(?, username),
+                    first_name = COALESCE(?, first_name),
+                    is_active = ?,
+                    updated_at = ?
+                WHERE chat_id = ?
+                """,
+                (username, first_name, next_active, now_iso, chat_id),
+            )
+            conn.commit()
+            cursor.execute("SELECT * FROM subscribers WHERE chat_id = ?", (chat_id,))
+            return self._row_to_subscriber(cursor.fetchone()), False
+
+    def get_subscriber(self, chat_id: int) -> dict | None:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM subscribers WHERE chat_id = ?", (chat_id,))
+            row = cursor.fetchone()
+            return self._row_to_subscriber(row) if row else None
+
+    def get_active_subscribers(self) -> list[dict]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM subscribers WHERE is_active = 1 ORDER BY chat_id ASC")
+            return [self._row_to_subscriber(row) for row in cursor.fetchall()]
+
+    def set_subscriber_active(self, chat_id: int, is_active: bool) -> bool:
+        now_iso = datetime.now(UTC).isoformat()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE subscribers SET is_active = ?, updated_at = ? WHERE chat_id = ?",
+                (1 if is_active else 0, now_iso, chat_id),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def toggle_subscriber_local_only(self, chat_id: int) -> bool:
+        now_iso = datetime.now(UTC).isoformat()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT local_only FROM subscribers WHERE chat_id = ?", (chat_id,))
+            row = cursor.fetchone()
+            new_val = 0 if (row and row["local_only"]) else 1
+            cursor.execute(
+                "UPDATE subscribers SET local_only = ?, updated_at = ? WHERE chat_id = ?",
+                (new_val, now_iso, chat_id),
+            )
+            conn.commit()
+            return bool(new_val)
+
+    def set_subscriber_min_discount(self, chat_id: int, min_discount: float) -> float:
+        now_iso = datetime.now(UTC).isoformat()
+        clamped = max(0.0, float(min_discount))
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE subscribers SET min_discount = ?, updated_at = ? WHERE chat_id = ?",
+                (clamped, now_iso, chat_id),
+            )
+            conn.commit()
+            return clamped
+
+    def toggle_subscriber_target(
+        self,
+        chat_id: int,
+        target_name: str,
+        all_target_names: list[str],
+    ) -> list[str]:
+        """Toggle one search category for a subscriber. Returns active target names."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT selected_targets FROM subscribers WHERE chat_id = ?", (chat_id,))
+            row = cursor.fetchone()
+            if row is None:
+                return list(all_target_names)
+
+            raw = row["selected_targets"]
+            current = list(all_target_names) if raw is None else json.loads(raw)
+
+            if target_name in current:
+                updated = [t for t in current if t != target_name]
+            else:
+                updated = [t for t in all_target_names if t in current or t == target_name]
+
+            if set(updated) == set(all_target_names):
+                stored_value = None
+                effective = list(all_target_names)
+            else:
+                stored_value = json.dumps(updated, ensure_ascii=False)
+                effective = updated
+
+            cursor.execute(
+                "UPDATE subscribers SET selected_targets = ?, updated_at = ? WHERE chat_id = ?",
+                (stored_value, now_iso, chat_id),
+            )
+            conn.commit()
+            return effective
+
+    def reset_subscriber_targets(self, chat_id: int) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE subscribers SET selected_targets = NULL, local_only = 0, min_discount = 0.0, updated_at = ? WHERE chat_id = ?",
+                (now_iso, chat_id),
+            )
+            conn.commit()
+
+    @staticmethod
+    def subscriber_matches_offer(subscriber: dict, offer: Offer, target_name: str) -> bool:
+        """Evaluates whether an offer passes the given subscriber's personal preferences."""
+        if not subscriber.get("is_active", True):
+            return False
+
+        selected_targets = subscriber.get("selected_targets")
+        if selected_targets is not None and target_name not in selected_targets:
+            return False
+
+        if subscriber.get("local_only") and not offer.is_local:
+            return False
+
+        min_discount = float(subscriber.get("min_discount") or 0.0)
+        return min_discount <= 0 or (offer.discount_pct is not None and offer.discount_pct >= min_discount)
 
     def check_and_update(self, offer: Offer) -> tuple[bool, int | None]:
         """
@@ -100,7 +330,6 @@ class Storage:
             row = cursor.fetchone()
 
             if row is None:
-                # Brand new offer
                 cursor.execute(
                     """
                     INSERT INTO seen_offers (
@@ -122,12 +351,10 @@ class Storage:
                 conn.commit()
                 return True, None
 
-            # Already seen offer: check for price changes
             old_price = row["price"]
 
             if offer.price is not None and old_price is not None:
                 if offer.price < old_price:
-                    # Price dropped!
                     cursor.execute(
                         """
                         INSERT INTO price_history (offer_id, old_price, new_price, changed_at)
@@ -148,8 +375,7 @@ class Storage:
                     offer.old_price = old_price
                     return False, old_price
 
-                elif offer.price > old_price:
-                    # Price increased (update baseline price so future drops calculate correctly)
+                if offer.price > old_price:
                     cursor.execute(
                         """
                         UPDATE seen_offers
@@ -161,7 +387,6 @@ class Storage:
                     conn.commit()
                     return False, None
 
-            # Price is unchanged or null - update last_seen_at
             cursor.execute(
                 "UPDATE seen_offers SET last_seen_at = ? WHERE id = ?",
                 (now_iso, offer.id),
@@ -177,17 +402,18 @@ class Storage:
             row = cursor.fetchone()
             return dict(row) if row else None
 
-    def add_favorite(self, offer_id: int) -> tuple[bool, str]:
-        """Adds an offer to favorites."""
+    def add_favorite(self, offer_id: int, chat_id: int = 0) -> tuple[bool, str]:
+        """Adds an offer to a user's favorites list."""
         now_iso = datetime.now(UTC).isoformat()
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            # Check if already in favorites
-            cursor.execute("SELECT id FROM favorites WHERE offer_id = ?", (offer_id,))
+            cursor.execute(
+                "SELECT id FROM favorites WHERE chat_id = ? AND offer_id = ?",
+                (chat_id, offer_id),
+            )
             if cursor.fetchone() is not None:
                 return False, "Оголошення вже є у списку обраних."
 
-            # Fetch offer details
             cursor.execute("SELECT * FROM seen_offers WHERE id = ?", (offer_id,))
             row = cursor.fetchone()
             if not row:
@@ -195,10 +421,11 @@ class Storage:
 
             cursor.execute(
                 """
-                INSERT INTO favorites (offer_id, title, price, currency, url, city, added_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO favorites (chat_id, offer_id, title, price, currency, url, city, added_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    chat_id,
                     row["id"],
                     row["title"],
                     row["price"],
@@ -211,35 +438,48 @@ class Storage:
             conn.commit()
             return True, "Оголошення успішно збережено в обране!"
 
-    def remove_favorite(self, offer_id: int) -> bool:
-        """Removes an offer from favorites."""
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM favorites WHERE offer_id = ?", (offer_id,))
-            conn.commit()
-            return cursor.rowcount > 0
-
-    def get_favorites(self, limit: int = 20) -> list[dict]:
-        """Returns list of bookmarked offers with updated prices."""
+    def remove_favorite(self, offer_id: int, chat_id: int = 0) -> bool:
+        """Removes an offer from a user's favorites."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                """
-                SELECT f.id, f.offer_id, f.title, s.price, f.currency, f.url, f.city, f.added_at
-                FROM favorites f
-                LEFT JOIN seen_offers s ON f.offer_id = s.id
-                ORDER BY f.id DESC
-                LIMIT ?
-                """,
-                (limit,),
+                "DELETE FROM favorites WHERE chat_id = ? AND offer_id = ?",
+                (chat_id, offer_id),
             )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def get_favorites(self, limit: int = 20, chat_id: int | None = None) -> list[dict]:
+        """Returns bookmarked offers with updated prices (scoped by chat_id if provided)."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            if chat_id is None:
+                cursor.execute(
+                    """
+                    SELECT f.id, f.chat_id, f.offer_id, f.title, s.price, f.currency, f.url, f.city, f.added_at
+                    FROM favorites f
+                    LEFT JOIN seen_offers s ON f.offer_id = s.id
+                    ORDER BY f.id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT f.id, f.chat_id, f.offer_id, f.title, s.price, f.currency, f.url, f.city, f.added_at
+                    FROM favorites f
+                    LEFT JOIN seen_offers s ON f.offer_id = s.id
+                    WHERE f.chat_id = ?
+                    ORDER BY f.id DESC
+                    LIMIT ?
+                    """,
+                    (chat_id, limit),
+                )
             return [dict(row) for row in cursor.fetchall()]
 
     def get_market_statistics(self, query: str, currency: str | None = "UAH") -> dict | None:
-        """
-        Computes market statistics across all seen offers matching search keywords.
-        Returns: min, max, avg, median, count, target_buy_price, and estimated margin.
-        """
+        """Computes market statistics across all seen offers matching search keywords."""
         words = [w.strip().lower() for w in query.split() if len(w.strip()) >= 2]
         if not words:
             return None
@@ -273,7 +513,6 @@ class Storage:
         max_price = prices[-1]
         avg_price = round(sum(prices) / count)
         median_price = round(statistics.median(prices))
-        # Recommended buy price for safe flip (~15-20% below median)
         target_buy_price = round(median_price * 0.82)
         est_margin = max(0, median_price - target_buy_price)
 
@@ -288,8 +527,8 @@ class Storage:
             "estimated_margin": est_margin,
         }
 
-    def get_stats(self) -> dict[str, int]:
-        """Returns statistics about tracked offers."""
+    def get_stats(self, chat_id: int | None = None) -> dict[str, int]:
+        """Returns statistics about tracked offers and subscribers."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM seen_offers")
@@ -301,8 +540,22 @@ class Storage:
             cursor.execute("SELECT COUNT(*) FROM favorites")
             total_favorites = cursor.fetchone()[0]
 
+            cursor.execute("SELECT COUNT(*) FROM subscribers")
+            total_subscribers = cursor.fetchone()[0]
+
+            cursor.execute("SELECT COUNT(*) FROM subscribers WHERE is_active = 1")
+            active_subscribers = cursor.fetchone()[0]
+
+            user_favorites = total_favorites
+            if chat_id is not None:
+                cursor.execute("SELECT COUNT(*) FROM favorites WHERE chat_id = ?", (chat_id,))
+                user_favorites = cursor.fetchone()[0]
+
             return {
                 "total_offers": total_offers,
                 "total_price_drops": total_price_drops,
                 "total_favorites": total_favorites,
+                "user_favorites": user_favorites,
+                "total_subscribers": total_subscribers,
+                "active_subscribers": active_subscribers,
             }

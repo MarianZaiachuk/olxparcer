@@ -1,15 +1,22 @@
 """
-Telegram notification module using aiogram with rich card formatting, photo previews, and interactive buttons.
+Telegram notification module using aiogram with rich card formatting, multi-user broadcast, and rate-limit handling.
 """
+
+from __future__ import annotations
 
 import asyncio
 import html
 import logging
+from collections.abc import Callable
 
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from models import Offer
@@ -21,7 +28,7 @@ class TelegramNotifier:
     def __init__(
         self,
         bot_token: str,
-        chat_id: str,
+        chat_id: str = "",
         priority_region_name: str = "Івано-Франківськ",
     ):
         self.bot_token = bot_token.strip()
@@ -29,7 +36,7 @@ class TelegramNotifier:
         self.priority_region_name = priority_region_name
         self.bot: Bot | None = None
 
-        if self.bot_token and self.chat_id:
+        if self.bot_token:
             self.bot = Bot(
                 token=self.bot_token,
                 default=DefaultBotProperties(parse_mode=ParseMode.HTML),
@@ -37,7 +44,7 @@ class TelegramNotifier:
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.bot and self.chat_id)
+        return bool(self.bot)
 
     async def close(self) -> None:
         if self.bot and self.bot.session:
@@ -58,13 +65,11 @@ class TelegramNotifier:
 
         lines = []
 
-        # Local badge (High priority for sniper)
         if offer.is_local:
             safe_priority = html.escape(self.priority_region_name.upper())
             lines.append(f"⚡ <b>[ЛОКАЛЬНО: {safe_priority} / ОБЛАСТЬ]</b>")
             lines.append("<i>(Можна забрати особисто / оглянути на місці!)</i>\n")
 
-        # Header: New or Price Drop
         if offer.is_price_drop and offer.old_price:
             drop_pct = offer.price_drop_percent or 0
             lines.append(f"📉 <b>ЦІНУ ЗНИЖЕНО НА {drop_pct}%!</b>")
@@ -82,7 +87,6 @@ class TelegramNotifier:
             time_str = offer.created_time.replace("T", " ").split("+")[0]
             lines.append(f"🕒 Опубліковано: {time_str}")
 
-        # Valuation and flipping analysis block
         if offer.market_price and offer.discount_pct is not None:
             lines.append("\n━━━━━━━━━━━━━━━━━━━━")
             if offer.deal_verdict:
@@ -118,70 +122,127 @@ class TelegramNotifier:
             ]
         )
 
-    async def send_deal_notification(self, offer: Offer, target_name: str) -> bool:
+    async def send_deal_to_chat(self, chat_id: int | str, offer: Offer, target_name: str) -> str:
         """
-        Sends an ad card to Telegram with photo preview and interactive buttons.
-        Falls back to a formatted text message if photo fails.
+        Sends an ad card to one specific Telegram chat.
+        Returns 'sent', 'blocked', or 'error'.
         """
-        if not self.is_configured or not self.bot:
-            logger.warning("TelegramNotifier is not configured. Skipping alert.")
-            return False
+        if not self.bot:
+            logger.warning("TelegramNotifier has no bot token. Skipping alert.")
+            return "error"
 
         caption = self._build_caption(offer, target_name)
         reply_markup = self._build_inline_keyboard(offer)
 
-        try:
-            if offer.photo_url and len(caption) <= 1024:
-                try:
-                    await self.bot.send_photo(
-                        chat_id=self.chat_id,
-                        photo=offer.photo_url,
-                        caption=caption,
-                        reply_markup=reply_markup,
-                    )
-                    return True
-                except TelegramRetryAfter as e:
-                    logger.warning(f"Telegram flood limit: sleeping {e.retry_after + 1}s")
-                    await asyncio.sleep(e.retry_after + 1)
-                    await self.bot.send_photo(
-                        chat_id=self.chat_id,
-                        photo=offer.photo_url,
-                        caption=caption,
-                        reply_markup=reply_markup,
-                    )
-                    return True
-                except Exception as photo_err:  # noqa: BLE001
-                    logger.debug(f"Could not send photo ({photo_err}), sending text fallback...")
-
-            # Fallback to text message
+        if offer.photo_url and len(caption) <= 1024:
             try:
-                await self.bot.send_message(
-                    chat_id=self.chat_id,
-                    text=caption,
+                await self.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=offer.photo_url,
+                    caption=caption,
                     reply_markup=reply_markup,
-                    disable_web_page_preview=False,
                 )
+                return "sent"
+            except TelegramForbiddenError:
+                return "blocked"
             except TelegramRetryAfter as e:
                 logger.warning(f"Telegram flood limit: sleeping {e.retry_after + 1}s")
                 await asyncio.sleep(e.retry_after + 1)
+                try:
+                    await self.bot.send_photo(
+                        chat_id=chat_id,
+                        photo=offer.photo_url,
+                        caption=caption,
+                        reply_markup=reply_markup,
+                    )
+                    return "sent"
+                except TelegramForbiddenError:
+                    return "blocked"
+                except Exception as retry_err:  # noqa: BLE001
+                    logger.debug(f"Photo retry fallback ({retry_err})")
+            except TelegramBadRequest as bad_req:
+                msg_lower = str(bad_req).lower()
+                if "chat not found" in msg_lower or "blocked" in msg_lower:
+                    return "blocked"
+                logger.debug(f"Photo rejected ({bad_req}), falling back to text...")
+            except Exception as photo_err:  # noqa: BLE001
+                logger.debug(f"Could not send photo ({photo_err}), sending text fallback...")
+
+        try:
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=caption,
+                reply_markup=reply_markup,
+                disable_web_page_preview=False,
+            )
+            return "sent"
+        except TelegramForbiddenError:
+            return "blocked"
+        except TelegramRetryAfter as e:
+            logger.warning(f"Telegram flood limit: sleeping {e.retry_after + 1}s")
+            await asyncio.sleep(e.retry_after + 1)
+            try:
                 await self.bot.send_message(
-                    chat_id=self.chat_id,
+                    chat_id=chat_id,
                     text=caption,
                     reply_markup=reply_markup,
                     disable_web_page_preview=False,
                 )
-            return True
-
+                return "sent"
+            except TelegramForbiddenError:
+                return "blocked"
+            except Exception as retry_err:  # noqa: BLE001
+                logger.error(f"Failed message retry for chat {chat_id}: {retry_err}")
+                return "error"
+        except TelegramBadRequest as bad_req:
+            msg_lower = str(bad_req).lower()
+            if "chat not found" in msg_lower or "blocked" in msg_lower:
+                return "blocked"
+            logger.error(f"Bad request sending to {chat_id}: {bad_req}")
+            return "error"
         except Exception as e:  # noqa: BLE001
-            logger.error(f"Failed to send Telegram notification for offer {offer.id}: {e}")
-            return False
+            logger.error(f"Failed to send Telegram notification to {chat_id} for offer {offer.id}: {e}")
+            return "error"
 
-    async def send_system_message(self, text: str) -> bool:
-        """Sends a simple system status / startup message."""
-        if not self.is_configured or not self.bot:
+    async def broadcast_deal(
+        self,
+        offer: Offer,
+        target_name: str,
+        subscribers: list[dict],
+        on_blocked: Callable[[int], object] | None = None,
+    ) -> int:
+        """Broadcasts an offer card to multiple active subscribers."""
+        if not self.bot or not subscribers:
+            return 0
+
+        sent_count = 0
+        for sub in subscribers:
+            chat_id = sub["chat_id"]
+            outcome = await self.send_deal_to_chat(chat_id, offer, target_name)
+            if outcome == "sent":
+                sent_count += 1
+            elif outcome == "blocked":
+                logger.info(f"Subscriber {chat_id} blocked the bot; deactivating.")
+                if on_blocked is not None:
+                    on_blocked(int(chat_id))
+            await asyncio.sleep(0.05)
+
+        return sent_count
+
+    async def send_deal_notification(self, offer: Offer, target_name: str) -> bool:
+        """Backward-compatible single-chat sender using default self.chat_id."""
+        if not self.is_configured or not self.chat_id:
+            logger.warning("TelegramNotifier is not configured with default chat_id. Skipping alert.")
+            return False
+        return (await self.send_deal_to_chat(self.chat_id, offer, target_name)) == "sent"
+
+    async def send_system_message(self, text: str, chat_id: int | str | None = None) -> bool:
+        """Sends a system status or startup message to explicit chat_id or default self.chat_id."""
+        target = chat_id or self.chat_id
+        if not self.bot or not target:
             return False
         try:
-            await self.bot.send_message(chat_id=self.chat_id, text=text)
+            await self.bot.send_message(chat_id=target, text=text)
             return True
         except Exception as e:  # noqa: BLE001
             logger.error(f"Failed to send system message: {e}")
