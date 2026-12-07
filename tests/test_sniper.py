@@ -539,6 +539,10 @@ def test_model_classifier_ecoflow_and_spam_guards():
     assert extract_model_key("Зарядна станція EcoFlow RIVER 2 Pro") == "ecoflow river 2 pro"
     assert extract_model_key("EcoFlow river 2pro") == "ecoflow river 2 pro"
     assert extract_model_key("Зарядна станція EcoFlow River 2 Max") == "ecoflow river 2 max"
+    assert (
+        extract_model_key("EcoFlow RIVER 260 Gen4 — Офіційна Продукція | ГАРАНТІЯ 5 РОКІВ")
+        == "ecoflow river 260"
+    )
     assert extract_model_key("Зарядна станція EcoFlow DELTA 2") == "ecoflow delta 2"
     assert (
         extract_model_key("Зарядна станція EcoFlow DELTA 3 Classic 1024 Вт·год 1800 Вт LiFePO4")

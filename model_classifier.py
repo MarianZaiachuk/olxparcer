@@ -175,7 +175,7 @@ def _extract_ecoflow(text: str) -> str | None:
     has_ecoflow = bool(re.search(r"\becoflow\b", text))
     extra_battery = bool(_EXTRA_BATTERY_RE.search(text))
 
-    river_match = re.search(r"\briver\b(?:\s+(2|3|260|288|370|600))?", text)
+    river_match = re.search(r"\briver\b(?:\s+(260|288|370|600|2|3)\b)?", text)
     if river_match and (
         has_ecoflow
         or river_match.group(1) is not None
