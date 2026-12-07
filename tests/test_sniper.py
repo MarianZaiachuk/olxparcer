@@ -13,6 +13,7 @@ from config import load_config
 from filter import DealFilter
 from models import Offer, SearchTarget
 from notifier import TelegramNotifier
+from regions import offer_matches_region
 from scraper import OLXScraper
 from storage import Storage
 from valuation import DealValuator, clean_title_for_stats
@@ -480,3 +481,42 @@ def test_config_env_overrides(monkeypatch: pytest.MonkeyPatch):
         assert cfg.telegram.admin_chat_id == "999"
         assert cfg.telegram.public_access is False
         assert cfg.database.path == db_target
+
+
+def test_ukraine_region_matching_and_subscriber_filter():
+    assert offer_matches_region("Київська область", "Київ", None) is True
+    assert offer_matches_region("Київська область", "Київ", "Київська область") is True
+    assert offer_matches_region("Закарпатська область", "Ужгород", "Закарпатська область") is True
+    assert offer_matches_region("Київська область", "Київ", "Львівська область") is False
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        storage = Storage(str(Path(tmpdir) / "reg.db"))
+        storage.upsert_subscriber(5001)
+        storage.set_subscriber_region(5001, "Львівська область")
+        sub = storage.get_subscriber(5001)
+        assert sub["region_filter"] == "Львівська область"
+
+        lviv_offer = Offer(id=1, title="MacBook Air M2", url="u1", price=30000, city="Львів", region="Львівська область")
+        kyiv_offer = Offer(id=2, title="MacBook Air M2", url="u2", price=30000, city="Київ", region="Київська область")
+        assert storage.subscriber_matches_offer(sub, lviv_offer, "MacBook") is True
+        assert storage.subscriber_matches_offer(sub, kyiv_offer, "MacBook") is False
+
+
+def test_canonical_clean_title_grouping():
+    assert clean_title_for_stats("Приставка Sony PS4 Pro 1TB (б/в)") == "ps4 pro"
+    assert clean_title_for_stats("Apple iPhone 14 Pro 256GB Deep Purple") == "iphone 14 pro"
+    assert clean_title_for_stats("Зарядна станція EcoFlow Delta 2") == "ecoflow delta 2"
+
+
+def test_get_recent_offers_orders_by_first_seen():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        storage = Storage(str(Path(tmpdir) / "order.db"))
+        first_offer = Offer(id=1, title="Old Ad", url="u1", price=10000, city="Київ")
+        second_offer = Offer(id=2, title="Brand New Ad", url="u2", price=12000, city="Київ")
+        storage.check_and_update(first_offer)
+        storage.check_and_update(second_offer)
+        # Re-polling first_offer updates last_seen_at, but newest must still put second_offer first
+        storage.check_and_update(first_offer)
+
+        rows = storage.get_recent_offers(limit=10, sort="newest")
+        assert [r["id"] for r in rows] == [2, 1]

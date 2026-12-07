@@ -1,5 +1,5 @@
 """
-Telegram bot handlers for public multi-user subscriptions, per-user filters, favorites, and analytics.
+Telegram bot handlers for public multi-user subscriptions, best/latest discovery, region selection, favorites, and analytics.
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from models import SearchTarget
+from models import Offer, SearchTarget
+from regions import UKRAINE_REGIONS
 from storage import Storage
 from valuation import DealValuator, clean_title_for_stats
 
@@ -52,11 +53,24 @@ def _short_target_label(name: str) -> str:
     return head[:28] if len(head) > 28 else head
 
 
+def _short_region_label(region_name: str) -> str:
+    return region_name.replace(" область", "")
+
+
 def _next_discount_step(current: float) -> float:
     for step in DISCOUNT_STEPS:
         if current < step:
             return step
     return 0.0
+
+
+def _active_region_label(sub: dict, default_region: str = "Івано-Франківська область") -> str:
+    reg = sub.get("region_filter")
+    if reg:
+        return reg
+    if sub.get("local_only"):
+        return default_region
+    return "Уся Україна"
 
 
 def create_bot_router(
@@ -101,7 +115,7 @@ def create_bot_router(
         return sub
 
     def _build_main_keyboard(sub: dict) -> InlineKeyboardMarkup:
-        toggle_label = "⏸ Пауза сповіщень" if sub["is_active"] else "▶️ Увімкнути сповіщення"
+        toggle_label = "⏸ Пауза" if sub["is_active"] else "▶️ Увімкнути"
         rows: list[list[InlineKeyboardButton]] = []
         if webapp_url and webapp_url.strip():
             rows.append(
@@ -115,11 +129,18 @@ def create_bot_router(
         rows.extend(
             [
                 [
-                    InlineKeyboardButton(text="⚙️ Мої фільтри", callback_data="menu:filters"),
+                    InlineKeyboardButton(text="🔥 Топ вигідні", callback_data="menu:top"),
+                    InlineKeyboardButton(text="🆕 Найновіші", callback_data="menu:latest"),
+                ],
+                [
+                    InlineKeyboardButton(text="📉 Зниження ціни", callback_data="menu:drops"),
+                    InlineKeyboardButton(text="⭐ Обране", callback_data="menu:favs"),
+                ],
+                [
+                    InlineKeyboardButton(text="⚙️ Фільтри та регіон", callback_data="menu:filters"),
                     InlineKeyboardButton(text=toggle_label, callback_data="sub:toggle"),
                 ],
                 [
-                    InlineKeyboardButton(text="⭐ Моє обране", callback_data="menu:favs"),
                     InlineKeyboardButton(text="📡 Статус", callback_data="menu:status"),
                 ],
             ]
@@ -128,20 +149,23 @@ def create_bot_router(
 
     def _build_home_text(sub: dict) -> str:
         state_line = "🟢 Активна" if sub["is_active"] else "⏸ На паузі"
+        region_line = html.escape(_active_region_label(sub))
         return (
             "🦅 <b>OLX Deal Sniper Bot</b>\n"
             "Автоматичний пошук вигідних угод на OLX 24/7 з оцінкою ринкової вартості.\n\n"
-            f"🔔 Розсилка: <b>{state_line}</b>\n\n"
+            f"🔔 Розсилка: <b>{state_line}</b> | 📍 Регіон: <b>{region_line}</b>\n\n"
             "<b>Команди:</b>\n"
-            "• /filters — налаштувати категорії, регіон і знижку\n"
+            "• /top — найвигідніші пропозиції прямо зараз\n"
+            "• /latest — останні додані оголошення\n"
+            "• /drops — оголошення зі зниженою ціною\n"
+            "• /filters — вибрати область України, категорії й знижку\n"
             "• /favorites — ваші збережені оголошення\n"
-            "• /stats <code>&lt;модель&gt;</code> — ринкова аналітика (напр. <code>/stats iphone 14</code>)\n"
-            "• /pause / /resume — призупинити або відновити сповіщення\n"
-            "• /status — статистика бази та вашого профілю"
+            "• /stats <code>&lt;модель&gt;</code> — ринкова аналітика\n"
+            "• /pause / /resume — пауза або відновлення розсилки"
         )
 
     def _build_filters_text(sub: dict) -> str:
-        region_mode = f"📍 Лише {html.escape(priority_region_name)}" if sub["local_only"] else "🌐 Уся Україна"
+        region_mode = html.escape(_active_region_label(sub))
         disc = int(sub["min_discount"])
         disc_text = "Усі пропозиції (≥ 0%)" if disc == 0 else f"Від -{disc}% нижче ринку"
         selected = sub.get("selected_targets")
@@ -151,17 +175,17 @@ def create_bot_router(
             f"• Регіон: <b>{region_mode}</b>\n"
             f"• Мінімальна знижка: <b>{disc_text}</b>\n"
             f"• Активних категорій: <b>{cat_count}/{len(target_names)}</b>\n\n"
-            "Натискайте кнопки нижче, щоб змінити параметри саме для вашого чату:"
+            "Оберіть область України, мінімальну знижку та потрібні категорії:"
         )
 
     def _build_filters_keyboard(sub: dict) -> InlineKeyboardMarkup:
-        local_text = f"📍 Регіон: Лише {priority_region_name}" if sub["local_only"] else "🌐 Регіон: Уся Україна"
+        reg_label = _short_region_label(_active_region_label(sub))
         disc = int(sub["min_discount"])
         disc_text = "🏷 Знижка: Будь-яка" if disc == 0 else f"🏷 Знижка: від -{disc}%"
 
         rows: list[list[InlineKeyboardButton]] = [
             [
-                InlineKeyboardButton(text=local_text, callback_data="flt:local"),
+                InlineKeyboardButton(text=f"📍 Регіон: {reg_label}", callback_data="flt:regions"),
                 InlineKeyboardButton(text=disc_text, callback_data="flt:disc"),
             ]
         ]
@@ -191,6 +215,33 @@ def create_bot_router(
         )
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
+    def _build_region_picker_keyboard(sub: dict) -> InlineKeyboardMarkup:
+        current = sub.get("region_filter")
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton(
+                    text=("✅ 🌐 Уся Україна" if not current else "🌐 Уся Україна"),
+                    callback_data="flt:reg:all",
+                )
+            ]
+        ]
+        row: list[InlineKeyboardButton] = []
+        for idx, reg_name in enumerate(UKRAINE_REGIONS):
+            prefix = "✅ " if current == reg_name else ""
+            row.append(
+                InlineKeyboardButton(
+                    text=f"{prefix}{_short_region_label(reg_name)}",
+                    callback_data=f"flt:reg:{idx}",
+                )
+            )
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([InlineKeyboardButton(text="⬅️ До фільтрів", callback_data="menu:filters")])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
     def _build_favorites_text(chat_id: int) -> str:
         favs = storage.get_favorites(limit=25, chat_id=chat_id)
         if not favs:
@@ -216,9 +267,11 @@ def create_bot_router(
     def _build_status_text(chat_id: int, sub: dict) -> str:
         stats = storage.get_stats(chat_id=chat_id)
         delivery = "🟢 Активна" if sub["is_active"] else "⏸ На паузі"
+        region_line = html.escape(_active_region_label(sub))
         lines = [
             "📡 <b>Статус монітора OLX</b>",
             f"🔔 Ваша розсилка: <b>{delivery}</b>",
+            f"📍 Ваш регіон: <b>{region_line}</b>",
             f"🎯 Активних пошуків: <b>{effective_targets_count}</b>",
             f"📦 Оголошень у базі: <b>{stats['total_offers']}</b>",
             f"📉 Знижень ціни: <b>{stats['total_price_drops']}</b>",
@@ -228,6 +281,103 @@ def create_bot_router(
             lines.append(
                 f"👥 Підписників (активні/всього): <b>{stats['active_subscribers']}/{stats['total_subscribers']}</b>"
             )
+        return "\n".join(lines)
+
+    def _filter_rows_by_subscriber(rows: list[dict], sub: dict) -> list[dict]:
+        selected = sub.get("selected_targets")
+        if selected is None:
+            return rows
+        return [r for r in rows if not r.get("target_name") or r["target_name"] in selected]
+
+    def _build_top_deals_text(sub: dict) -> str:
+        reg = sub.get("region_filter")
+        rows = storage.get_recent_offers(limit=250, region_filter=reg, sort="newest")
+        rows = _filter_rows_by_subscriber(rows, sub)
+        used_fallback_all = False
+        if reg and not rows:
+            rows = storage.get_recent_offers(limit=250, sort="newest")
+            rows = _filter_rows_by_subscriber(rows, sub)
+            used_fallback_all = True
+
+        valued: list[tuple[dict, Offer]] = []
+        for row in rows:
+            offer = Offer(
+                id=int(row["id"]),
+                title=row["title"],
+                url=row["url"] or "",
+                price=row.get("price"),
+                currency=row.get("currency") or "UAH",
+                city=row.get("city") or "Невідомо",
+                region=row.get("region") or "Україна",
+                is_local=bool(row.get("is_local")),
+            )
+            deal_valuator.evaluate(offer)
+            if offer.discount_pct is not None and offer.discount_pct > 0:
+                valued.append((row, offer))
+
+        valued.sort(key=lambda pair: (pair[1].discount_pct or 0, pair[1].estimated_profit or 0), reverse=True)
+        top_items = valued[:6]
+        if not top_items:
+            return (
+                "🔥 <b>Топ вигідних пропозицій зараз:</b>\n\n"
+                "Бот ще накопичує статистику по нових товарах, щоб точно порахувати медіану ринку. "
+                "Перегляньте <b>/latest</b> (найновіші) або відкрийте Mini App!"
+            )
+
+        scope_note = f" ({html.escape(reg)})" if reg and not used_fallback_all else " (Уся Україна)"
+        lines = [f"🔥 <b>Найвигідніші угоди зараз{scope_note}:</b>\n"]
+        if used_fallback_all and reg:
+            lines.append(f"<i>У регіоні {html.escape(reg)} поки немає вигідних угод, показано по всій Україні:</i>\n")
+
+        for idx, (_row, off) in enumerate(top_items, 1):
+            title = html.escape(off.title)
+            price_s = f"{off.price:,}".replace(",", " ")
+            mkt_s = f"{off.market_price:,}".replace(",", " ")
+            profit_s = f"{max(0, off.estimated_profit or 0):,}".replace(",", " ")
+            url = html.escape(off.url, quote=True)
+            lines.append(f"{idx}. <b>{title}</b>")
+            lines.append(
+                f"   💰 <b>{price_s} грн</b> (ринок ~{mkt_s}, <b>-{off.discount_pct}%</b> | +{profit_s} грн) · 📍 {html.escape(off.city)}"
+            )
+            lines.append(f'   🔗 <a href="{url}">Відкрити на OLX</a>\n')
+        return "\n".join(lines)
+
+    def _build_latest_deals_text(sub: dict) -> str:
+        reg = sub.get("region_filter")
+        rows = storage.get_recent_offers(limit=30, region_filter=reg, sort="newest")
+        rows = _filter_rows_by_subscriber(rows, sub)[:6]
+        if not rows:
+            return "🆕 Оголошень за вашими фільтрами поки не знайдено."
+
+        scope_note = f" ({html.escape(reg)})" if reg else ""
+        lines = [f"🆕 <b>Останні додані оголошення{scope_note}:</b>\n"]
+        for idx, row in enumerate(rows, 1):
+            title = html.escape(row["title"])
+            price_s = f"{row['price']:,}".replace(",", " ") + " грн" if row.get("price") else "Договірна"
+            city = html.escape(row.get("city") or "Невідомо")
+            url = html.escape(row.get("url") or "", quote=True)
+            lines.append(f"{idx}. <b>{title}</b>")
+            lines.append(f"   💰 <b>{price_s}</b> · 📍 {city}")
+            lines.append(f'   🔗 <a href="{url}">Відкрити на OLX</a>\n')
+        return "\n".join(lines)
+
+    def _build_drops_text(sub: dict) -> str:
+        reg = sub.get("region_filter")
+        rows = storage.get_recent_offers(limit=30, region_filter=reg, sort="drops", drops_only=True)
+        rows = _filter_rows_by_subscriber(rows, sub)[:6]
+        if not rows:
+            return "📉 Поки що немає нових зафіксованих знижень цін. Моніторинг триває!"
+
+        lines = ["📉 <b>Свіжі зниження цін:</b>\n"]
+        for idx, row in enumerate(rows, 1):
+            title = html.escape(row["title"])
+            new_p = f"{row['price']:,}".replace(",", " ")
+            old_p = f"{row['old_price']:,}".replace(",", " ") if row.get("old_price") else "?"
+            city = html.escape(row.get("city") or "Невідомо")
+            url = html.escape(row.get("url") or "", quote=True)
+            lines.append(f"{idx}. <b>{title}</b>")
+            lines.append(f"   📉 Було <s>{old_p}</s> → <b>{new_p} грн</b> · 📍 {city}")
+            lines.append(f'   🔗 <a href="{url}">Відкрити на OLX</a>\n')
         return "\n".join(lines)
 
     @router.message(Command("start", "menu", "help"))
@@ -241,6 +391,27 @@ def create_bot_router(
             activate=True,
         )
         await message.answer(_build_home_text(sub), reply_markup=_build_main_keyboard(sub))
+
+    @router.message(Command("top"))
+    async def cmd_top(message: Message) -> None:
+        if not _is_authorized(message.chat.id):
+            return
+        sub = _ensure_subscriber(message.chat.id, message.from_user)
+        await message.answer(_build_top_deals_text(sub), disable_web_page_preview=True)
+
+    @router.message(Command("latest"))
+    async def cmd_latest(message: Message) -> None:
+        if not _is_authorized(message.chat.id):
+            return
+        sub = _ensure_subscriber(message.chat.id, message.from_user)
+        await message.answer(_build_latest_deals_text(sub), disable_web_page_preview=True)
+
+    @router.message(Command("drops"))
+    async def cmd_drops(message: Message) -> None:
+        if not _is_authorized(message.chat.id):
+            return
+        sub = _ensure_subscriber(message.chat.id, message.from_user)
+        await message.answer(_build_drops_text(sub), disable_web_page_preview=True)
 
     @router.message(Command("pause"))
     async def cmd_pause(message: Message) -> None:
@@ -328,6 +499,51 @@ def create_bot_router(
         if callback.message:
             await callback.message.edit_text(_build_home_text(sub), reply_markup=_build_main_keyboard(sub))
 
+    @router.callback_query(F.data == "menu:top")
+    async def cb_menu_top(callback: CallbackQuery) -> None:
+        chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+        if not _is_authorized(chat_id):
+            await callback.answer("⛔ Недостатньо прав.", show_alert=True)
+            return
+        sub = _ensure_subscriber(chat_id, callback.from_user)
+        await callback.answer()
+        if callback.message:
+            await callback.message.edit_text(
+                _build_top_deals_text(sub),
+                reply_markup=_build_main_keyboard(sub),
+                disable_web_page_preview=True,
+            )
+
+    @router.callback_query(F.data == "menu:latest")
+    async def cb_menu_latest(callback: CallbackQuery) -> None:
+        chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+        if not _is_authorized(chat_id):
+            await callback.answer("⛔ Недостатньо прав.", show_alert=True)
+            return
+        sub = _ensure_subscriber(chat_id, callback.from_user)
+        await callback.answer()
+        if callback.message:
+            await callback.message.edit_text(
+                _build_latest_deals_text(sub),
+                reply_markup=_build_main_keyboard(sub),
+                disable_web_page_preview=True,
+            )
+
+    @router.callback_query(F.data == "menu:drops")
+    async def cb_menu_drops(callback: CallbackQuery) -> None:
+        chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+        if not _is_authorized(chat_id):
+            await callback.answer("⛔ Недостатньо прав.", show_alert=True)
+            return
+        sub = _ensure_subscriber(chat_id, callback.from_user)
+        await callback.answer()
+        if callback.message:
+            await callback.message.edit_text(
+                _build_drops_text(sub),
+                reply_markup=_build_main_keyboard(sub),
+                disable_web_page_preview=True,
+            )
+
     @router.callback_query(F.data == "menu:filters")
     async def cb_menu_filters(callback: CallbackQuery) -> None:
         chat_id = callback.message.chat.id if callback.message else callback.from_user.id
@@ -337,6 +553,46 @@ def create_bot_router(
         sub = _ensure_subscriber(chat_id, callback.from_user)
         await callback.answer()
         if callback.message:
+            await callback.message.edit_text(_build_filters_text(sub), reply_markup=_build_filters_keyboard(sub))
+
+    @router.callback_query(F.data == "flt:regions")
+    async def cb_flt_regions(callback: CallbackQuery) -> None:
+        chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+        if not _is_authorized(chat_id):
+            await callback.answer("⛔ Недостатньо прав.", show_alert=True)
+            return
+        sub = _ensure_subscriber(chat_id, callback.from_user)
+        await callback.answer()
+        if callback.message:
+            await callback.message.edit_text(
+                "📍 <b>Оберіть область України для сповіщень:</b>",
+                reply_markup=_build_region_picker_keyboard(sub),
+            )
+
+    @router.callback_query(F.data.startswith("flt:reg:"))
+    async def cb_flt_set_region(callback: CallbackQuery) -> None:
+        chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+        if not _is_authorized(chat_id):
+            await callback.answer("⛔ Недостатньо прав.", show_alert=True)
+            return
+        _ensure_subscriber(chat_id, callback.from_user)
+        suffix = (callback.data or "").split(":")[-1]
+        if suffix == "all":
+            storage.set_subscriber_region(chat_id, None)
+            toast = "🌐 Уся Україна"
+        else:
+            try:
+                idx = int(suffix)
+                chosen = UKRAINE_REGIONS[idx]
+            except (ValueError, IndexError):
+                await callback.answer("⚠️ Регіон не знайдено.")
+                return
+            storage.set_subscriber_region(chat_id, chosen)
+            toast = f"📍 {chosen}"
+
+        sub = storage.get_subscriber(chat_id)
+        await callback.answer(toast)
+        if callback.message and sub:
             await callback.message.edit_text(_build_filters_text(sub), reply_markup=_build_filters_keyboard(sub))
 
     @router.callback_query(F.data == "menu:status")

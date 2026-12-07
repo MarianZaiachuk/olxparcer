@@ -21,11 +21,11 @@ class DealValuation(BaseModel):
     verdict: str
 
 
-# Liquidity heuristics for Ukrainian classifieds market
 HIGH_LIQUIDITY_PATTERNS = [
     (r"\biphone\s*(1[3-7])\b", 9.6, "Дуже висока 🚀 (1-2 дні)"),
     (r"\biphone\s*(1[1-2])\b", 9.2, "Висока ⚡ (2-4 дні)"),
     (r"\bplaystation\s*5\b|\bps5\b", 9.5, "Дуже висока 🚀 (1-3 дні)"),
+    (r"\bplaystation\s*4\b|\bps4\b", 8.7, "Висока ⚡ (2-4 дні)"),
     (r"\bsteam\s*deck\b", 9.0, "Висока ⚡ (2-4 дні)"),
     (r"\bmacbook\s*(air|pro)?\s*(m[1-4])\b", 9.1, "Висока ⚡ (2-5 днів)"),
     (r"\becoflow\b|\bbluetti\b", 9.3, "Дуже висока 🔥 (1-3 дні)"),
@@ -36,14 +36,84 @@ HIGH_LIQUIDITY_PATTERNS = [
     (r"\bapple\s*watch\b", 7.8, "Середня ⚖️ (5-8 днів)"),
 ]
 
+TITLE_NOISE_WORDS = {
+    "продам",
+    "продаю",
+    "продаж",
+    "новий",
+    "нова",
+    "нове",
+    "б",
+    "в",
+    "бу",
+    "б/в",
+    "стан",
+    "ідеал",
+    "ідеальний",
+    "ідеальному",
+    "гарний",
+    "терміново",
+    "торг",
+    "чохол",
+    "apple",
+    "sony",
+    "приставка",
+    "телефон",
+    "смартфон",
+    "ноутбук",
+    "оригінал",
+    "гарантія",
+    "ігрова",
+    "консоль",
+    "портативна",
+    "зарядна",
+    "станція",
+    "gb",
+    "tb",
+    "neverlock",
+    "esim",
+    "sim",
+    "black",
+    "white",
+    "blue",
+    "red",
+    "gold",
+    "pink",
+    "green",
+    "yellow",
+    "graphite",
+    "silver",
+    "midnight",
+    "starlight",
+    "space",
+    "gray",
+    "grey",
+    "desert",
+    "natural",
+    "titanium",
+    "purple",
+    "deep",
+}
+
+STORAGE_TOKEN_RE = re.compile(r"^\d+(?:gb|tb|гб|тб)?/\d+(?:gb|tb|гб|тб)$|^\d+(?:gb|tb|гб|тб)$")
+
 
 def clean_title_for_stats(title: str) -> str:
-    """Extracts core model tokens from ad title for market statistics grouping."""
-    cleaned = re.sub(r"[^\w\s]", " ", title.lower())
-    words = cleaned.split()
-    stop = {"продам", "новий", "бу", "нова", "стан", "ідеал", "гарний", "терміново", "торг", "чохол"}
-    meaningful = [w for w in words if w not in stop]
-    return " ".join(meaningful[:3]) if meaningful else title[:20]
+    """Extracts canonical model tokens from an ad title for market statistics grouping."""
+    normalized = re.sub(r"[^\w\s/]", " ", title.lower())
+
+    tokens: list[str] = []
+    for raw_word in normalized.split():
+        word = raw_word.strip("/")
+        if not word or word in TITLE_NOISE_WORDS:
+            continue
+        if STORAGE_TOKEN_RE.match(word):
+            continue
+        tokens.append(word)
+        if len(tokens) == 3:
+            break
+
+    return " ".join(tokens) if tokens else title[:20]
 
 
 class DealValuator:
@@ -66,32 +136,21 @@ class DealValuator:
         if not offer.price or offer.price <= 0:
             return None
 
-        # 1. Clean title into search keywords (e.g. 'iphone', '14', 'pro')
         query = clean_title_for_stats(offer.title)
-
-        # 2. Get market stats from DB (isolated by currency)
         stats = self.storage.get_market_statistics(query, currency=offer.currency)
 
         market_price = None
         if stats and stats["sample_count"] >= 3:
             market_price = stats["median_price"]
 
-        # If insufficient DB history, we skip or require at least some baseline
         if not market_price:
             return None
 
-        # 3. Calculate discount vs market
         discount_pct = round(((market_price - offer.price) / market_price) * 100, 1)
-
-        # 4. Calculate resale targets
-        # Quick resale: 93-95% of market median for fast liquidation
         quick_resale = round(market_price * 0.94)
         normal_resale = market_price
-
-        # Estimated profit on fast liquidation
         estimated_profit = quick_resale - offer.price
 
-        # 5. Liquidity & verdict
         liquidity_score, liquidity_label = self.estimate_liquidity(offer.title)
 
         if discount_pct >= 20 and estimated_profit >= 2500:
@@ -114,7 +173,6 @@ class DealValuator:
             verdict=verdict,
         )
 
-        # Attach metrics directly to offer
         offer.market_price = market_price
         offer.discount_pct = discount_pct
         offer.resale_price = quick_resale

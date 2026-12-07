@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from models import Offer
+from regions import offer_matches_region
 
 
 class Storage:
@@ -50,6 +51,7 @@ class Storage:
                     photo_url TEXT,
                     target_name TEXT,
                     is_local INTEGER NOT NULL DEFAULT 0,
+                    created_time TEXT,
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL
                 )
@@ -63,6 +65,9 @@ class Storage:
                 cursor.execute("ALTER TABLE seen_offers ADD COLUMN target_name TEXT")
             if "is_local" not in offer_columns:
                 cursor.execute("ALTER TABLE seen_offers ADD COLUMN is_local INTEGER NOT NULL DEFAULT 0")
+            if "created_time" not in offer_columns:
+                cursor.execute("ALTER TABLE seen_offers ADD COLUMN created_time TEXT")
+
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS price_history (
@@ -83,6 +88,7 @@ class Storage:
                     first_name TEXT,
                     is_active INTEGER NOT NULL DEFAULT 1,
                     local_only INTEGER NOT NULL DEFAULT 0,
+                    region_filter TEXT,
                     min_discount REAL NOT NULL DEFAULT 0.0,
                     selected_targets TEXT,
                     created_at TEXT NOT NULL,
@@ -90,6 +96,10 @@ class Storage:
                 )
                 """
             )
+            cursor.execute("PRAGMA table_info(subscribers)")
+            sub_columns = {row["name"] for row in cursor.fetchall()}
+            if "region_filter" not in sub_columns:
+                cursor.execute("ALTER TABLE subscribers ADD COLUMN region_filter TEXT")
 
             cursor.execute("PRAGMA table_info(favorites)")
             fav_columns = {row["name"] for row in cursor.fetchall()}
@@ -143,6 +153,9 @@ class Storage:
                 "CREATE INDEX IF NOT EXISTS idx_price_history_offer_id ON price_history(offer_id)"
             )
             cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_seen_offers_first_seen ON seen_offers(first_seen_at DESC)"
+            )
+            cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_favorites_offer_id ON favorites(offer_id)"
             )
             cursor.execute(
@@ -156,12 +169,14 @@ class Storage:
     def _row_to_subscriber(self, row: sqlite3.Row) -> dict:
         raw_targets = row["selected_targets"]
         selected_targets = json.loads(raw_targets) if raw_targets else None
+        region_filter = dict(row).get("region_filter")
         return {
             "chat_id": int(row["chat_id"]),
             "username": row["username"],
             "first_name": row["first_name"],
             "is_active": bool(row["is_active"]),
             "local_only": bool(row["local_only"]),
+            "region_filter": region_filter or None,
             "min_discount": float(row["min_discount"] or 0.0),
             "selected_targets": selected_targets,
             "created_at": row["created_at"],
@@ -186,9 +201,9 @@ class Storage:
                 cursor.execute(
                     """
                     INSERT INTO subscribers (
-                        chat_id, username, first_name, is_active, local_only, min_discount,
-                        selected_targets, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 0, 0.0, NULL, ?, ?)
+                        chat_id, username, first_name, is_active, local_only, region_filter,
+                        min_discount, selected_targets, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 0, NULL, 0.0, NULL, ?, ?)
                     """,
                     (chat_id, username, first_name, is_active, now_iso, now_iso),
                 )
@@ -236,16 +251,30 @@ class Storage:
             conn.commit()
             return cursor.rowcount > 0
 
-    def toggle_subscriber_local_only(self, chat_id: int) -> bool:
+    def set_subscriber_region(self, chat_id: int, region_filter: str | None) -> str | None:
+        now_iso = datetime.now(UTC).isoformat()
+        clean_region = region_filter.strip() if region_filter and region_filter.strip() else None
+        local_flag = 1 if clean_region else 0
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE subscribers SET region_filter = ?, local_only = ?, updated_at = ? WHERE chat_id = ?",
+                (clean_region, local_flag, now_iso, chat_id),
+            )
+            conn.commit()
+            return clean_region
+
+    def toggle_subscriber_local_only(self, chat_id: int, default_region: str = "Івано-Франківська область") -> bool:
         now_iso = datetime.now(UTC).isoformat()
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT local_only FROM subscribers WHERE chat_id = ?", (chat_id,))
             row = cursor.fetchone()
             new_val = 0 if (row and row["local_only"]) else 1
+            next_region = default_region if new_val else None
             cursor.execute(
-                "UPDATE subscribers SET local_only = ?, updated_at = ? WHERE chat_id = ?",
-                (new_val, now_iso, chat_id),
+                "UPDATE subscribers SET local_only = ?, region_filter = ?, updated_at = ? WHERE chat_id = ?",
+                (new_val, next_region, now_iso, chat_id),
             )
             conn.commit()
             return bool(new_val)
@@ -304,7 +333,11 @@ class Storage:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "UPDATE subscribers SET selected_targets = NULL, local_only = 0, min_discount = 0.0, updated_at = ? WHERE chat_id = ?",
+                """
+                UPDATE subscribers
+                SET selected_targets = NULL, local_only = 0, region_filter = NULL, min_discount = 0.0, updated_at = ?
+                WHERE chat_id = ?
+                """,
                 (now_iso, chat_id),
             )
             conn.commit()
@@ -315,6 +348,8 @@ class Storage:
         *,
         is_active: bool | None = None,
         local_only: bool | None = None,
+        region_filter: str | None = None,
+        clear_region: bool = False,
         min_discount: float | None = None,
         selected_targets: list[str] | None = None,
         reset_targets: bool = False,
@@ -329,7 +364,19 @@ class Storage:
                 return None
 
             next_active = existing["is_active"] if is_active is None else (1 if is_active else 0)
-            next_local = existing["local_only"] if local_only is None else (1 if local_only else 0)
+            existing_region = dict(existing).get("region_filter")
+
+            if reset_targets or clear_region:
+                next_region = None
+                next_local = 0
+            elif region_filter is not None:
+                clean_reg = region_filter.strip()
+                next_region = clean_reg or None
+                next_local = 1 if next_region else 0
+            else:
+                next_region = existing_region
+                next_local = existing["local_only"] if local_only is None else (1 if local_only else 0)
+
             next_discount = (
                 float(existing["min_discount"] or 0.0)
                 if min_discount is None
@@ -345,10 +392,10 @@ class Storage:
             cursor.execute(
                 """
                 UPDATE subscribers
-                SET is_active = ?, local_only = ?, min_discount = ?, selected_targets = ?, updated_at = ?
+                SET is_active = ?, local_only = ?, region_filter = ?, min_discount = ?, selected_targets = ?, updated_at = ?
                 WHERE chat_id = ?
                 """,
-                (next_active, next_local, next_discount, next_targets, now_iso, chat_id),
+                (next_active, next_local, next_region, next_discount, next_targets, now_iso, chat_id),
             )
             conn.commit()
             cursor.execute("SELECT * FROM subscribers WHERE chat_id = ?", (chat_id,))
@@ -364,7 +411,14 @@ class Storage:
         if selected_targets is not None and target_name not in selected_targets:
             return False
 
-        if subscriber.get("local_only") and not offer.is_local:
+        region_filter = subscriber.get("region_filter")
+        if region_filter:
+            matches_reg = offer_matches_region(offer.region, offer.city, region_filter) or (
+                region_filter == "Івано-Франківська область" and offer.is_local
+            )
+            if not matches_reg:
+                return False
+        elif subscriber.get("local_only") and not offer.is_local:
             return False
 
         min_discount = float(subscriber.get("min_discount") or 0.0)
@@ -390,8 +444,9 @@ class Storage:
                 cursor.execute(
                     """
                     INSERT INTO seen_offers (
-                        id, title, price, currency, url, city, region, photo_url, target_name, is_local, first_seen_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        id, title, price, currency, url, city, region, photo_url, target_name,
+                        is_local, created_time, first_seen_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         offer.id,
@@ -404,6 +459,7 @@ class Storage:
                         offer.photo_url,
                         target_name,
                         local_flag,
+                        offer.created_time,
                         now_iso,
                         now_iso,
                     ),
@@ -428,10 +484,20 @@ class Storage:
                         SET price = ?, last_seen_at = ?, title = ?,
                             photo_url = COALESCE(?, photo_url),
                             target_name = COALESCE(?, target_name),
-                            is_local = ?
+                            is_local = ?,
+                            created_time = COALESCE(?, created_time)
                         WHERE id = ?
                         """,
-                        (offer.price, now_iso, offer.title, offer.photo_url, target_name, local_flag, offer.id),
+                        (
+                            offer.price,
+                            now_iso,
+                            offer.title,
+                            offer.photo_url,
+                            target_name,
+                            local_flag,
+                            offer.created_time,
+                            offer.id,
+                        ),
                     )
                     conn.commit()
                     offer.is_price_drop = True
@@ -445,10 +511,20 @@ class Storage:
                         SET price = ?, last_seen_at = ?, title = ?,
                             photo_url = COALESCE(?, photo_url),
                             target_name = COALESCE(?, target_name),
-                            is_local = ?
+                            is_local = ?,
+                            created_time = COALESCE(?, created_time)
                         WHERE id = ?
                         """,
-                        (offer.price, now_iso, offer.title, offer.photo_url, target_name, local_flag, offer.id),
+                        (
+                            offer.price,
+                            now_iso,
+                            offer.title,
+                            offer.photo_url,
+                            target_name,
+                            local_flag,
+                            offer.created_time,
+                            offer.id,
+                        ),
                     )
                     conn.commit()
                     return False, None
@@ -459,10 +535,11 @@ class Storage:
                 SET last_seen_at = ?,
                     photo_url = COALESCE(?, photo_url),
                     target_name = COALESCE(?, target_name),
-                    is_local = ?
+                    is_local = ?,
+                    created_time = COALESCE(?, created_time)
                 WHERE id = ?
                 """,
-                (now_iso, offer.photo_url, target_name, local_flag, offer.id),
+                (now_iso, offer.photo_url, target_name, local_flag, offer.created_time, offer.id),
             )
             conn.commit()
             return False, None
@@ -473,8 +550,11 @@ class Storage:
         query: str | None = None,
         target_name: str | None = None,
         local_only: bool = False,
+        region_filter: str | None = None,
+        sort: str = "newest",
+        drops_only: bool = False,
     ) -> list[dict]:
-        """Returns recent tracked offers optionally filtered by search text, target category, or locality."""
+        """Returns tracked offers filtered by search, target, region, and sort mode."""
         conditions: list[str] = ["s.price IS NOT NULL"]
         params: list[object] = []
 
@@ -487,31 +567,63 @@ class Storage:
             conditions.append("s.target_name = ?")
             params.append(target_name)
 
-        if local_only:
+        if local_only and not region_filter:
             conditions.append("s.is_local = 1")
+
+        if drops_only or sort == "drops":
+            conditions.append(
+                "EXISTS (SELECT 1 FROM price_history ph WHERE ph.offer_id = s.id AND ph.old_price > s.price)"
+            )
+
+        if sort == "cheapest":
+            order_sql = "s.price ASC, s.first_seen_at DESC"
+        elif sort == "drops" or drops_only:
+            order_sql = "COALESCE(drop_at, s.last_seen_at) DESC, s.id DESC"
+        else:
+            order_sql = "s.first_seen_at DESC, s.id DESC"
+
+        clamped_limit = max(1, min(int(limit), 300))
+        sql_limit = 400 if region_filter else clamped_limit
 
         where_sql = " AND ".join(conditions)
         sql = f"""
             SELECT s.id, s.title, s.price, s.currency, s.url, s.city, s.region,
-                   s.photo_url, s.target_name, s.is_local, s.first_seen_at, s.last_seen_at,
+                   s.photo_url, s.target_name, s.is_local, s.created_time,
+                   s.first_seen_at, s.last_seen_at,
                    (
                        SELECT ph.old_price
                        FROM price_history ph
                        WHERE ph.offer_id = s.id
                        ORDER BY ph.id DESC
                        LIMIT 1
-                   ) AS old_price
+                   ) AS old_price,
+                   (
+                       SELECT ph.changed_at
+                       FROM price_history ph
+                       WHERE ph.offer_id = s.id
+                       ORDER BY ph.id DESC
+                       LIMIT 1
+                   ) AS drop_at
             FROM seen_offers s
             WHERE {where_sql}
-            ORDER BY s.last_seen_at DESC, s.id DESC
+            ORDER BY {order_sql}
             LIMIT ?
         """
-        params.append(max(1, min(int(limit), 100)))
+        params.append(sql_limit)
 
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(sql, params)
-            return [dict(row) for row in cursor.fetchall()]
+            rows = [dict(row) for row in cursor.fetchall()]
+
+        if region_filter:
+            rows = [
+                row
+                for row in rows
+                if offer_matches_region(row.get("region"), row.get("city"), region_filter)
+            ]
+
+        return rows[:clamped_limit]
 
     def get_offer_by_id(self, offer_id: int) -> dict | None:
         """Retrieves a single offer by ID."""

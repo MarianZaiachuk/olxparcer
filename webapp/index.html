@@ -29,23 +29,26 @@
         <!-- TAB 1: DEALS -->
         <section id="tab-deals" class="tab-panel active">
           <div class="controls-card">
-            <div class="search-row">
+            <div class="segmented sort-bar" id="deals-sort">
+              <button type="button" data-sort="best">Вигідні</button>
+              <button type="button" class="active" data-sort="newest">Найновіші</button>
+              <button type="button" data-sort="drops">Знижки</button>
+              <button type="button" data-sort="cheapest">Дешевші</button>
+            </div>
+
+            <div class="filter-row">
               <input
                 id="deals-search"
                 type="search"
                 class="input"
-                placeholder="Пошук моделі або міста (напр. iPhone 15)..."
+                placeholder="Пошук моделі чи міста (напр. iPhone 15)..."
               />
+              <select id="deals-region" class="select-input" aria-label="Регіон України">
+                <option value="">🌐 Уся Україна</option>
+              </select>
             </div>
+
             <div class="chip-strip" id="target-chips"></div>
-            <div class="chip-strip secondary-strip">
-              <button type="button" id="chip-local-only" class="chip">
-                Лише пріоритетний регіон
-              </button>
-              <button type="button" id="chip-refresh" class="chip">
-                Оновити стрічку
-              </button>
-            </div>
           </div>
 
           <div id="deals-list" class="deals-list"></div>
@@ -93,15 +96,12 @@
               </label>
             </div>
 
-            <div class="setting-row">
-              <div>
-                <div class="setting-title" id="flt-local-title">Лише локальний регіон</div>
-                <div class="setting-desc">Оголошення для особистого огляду</div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="flt-local" />
-                <span class="slider"></span>
-              </label>
+            <div class="setting-block">
+              <div class="setting-title">Область / Регіон сповіщень</div>
+              <div class="setting-desc">Оберіть конкретну область або всю Україну</div>
+              <select id="flt-region" class="select-input select-full">
+                <option value="">🌐 Уся Україна</option>
+              </select>
             </div>
 
             <div class="setting-block">

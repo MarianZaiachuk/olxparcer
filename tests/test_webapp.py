@@ -149,13 +149,27 @@ async def test_webapp_endpoints_and_auth():
                 headers=headers,
                 json={
                     "is_active": True,
-                    "local_only": True,
+                    "region_filter": "Київська область",
                     "min_discount": 10,
                     "selected_targets": ["Apple iPhone"],
                 },
             )
             assert pref_res.status == 200
             pref_json = await pref_res.json()
+            assert pref_json["subscriber"]["region_filter"] == "Київська область"
             assert pref_json["subscriber"]["local_only"] is True
             assert pref_json["subscriber"]["min_discount"] == 10.0
             assert pref_json["subscriber"]["selected_targets"] == ["Apple iPhone"]
+
+            best_res = await client.get("/api/deals?sort=best")
+            assert best_res.status == 200
+            best_json = await best_res.json()
+            assert best_json["sort"] == "best"
+            assert best_json["count"] >= 1
+            assert best_json["deals"][0]["discount_pct"] > 0
+
+            region_res = await client.get("/api/deals?region=%D0%9A%D0%B8%D1%97%D0%B2%D1%81%D1%8C%D0%BA%D0%B0%20%D0%BE%D0%B1%D0%BB%D0%B0%D1%81%D1%82%D1%8C")
+            assert region_res.status == 200
+            region_json = await region_res.json()
+            assert region_json["count"] == 1
+            assert region_json["deals"][0]["city"] == "Київ"

@@ -109,7 +109,10 @@ class DealSniper:
                 await self.notifier.bot.set_my_commands(
                     [
                         BotCommand(command="start", description="Головне меню та підписка"),
-                        BotCommand(command="filters", description="Налаштувати категорії та регіон"),
+                        BotCommand(command="top", description="Топ вигідних пропозицій зараз"),
+                        BotCommand(command="latest", description="Найновіші додані оголошення"),
+                        BotCommand(command="drops", description="Зниження цін"),
+                        BotCommand(command="filters", description="Вибрати область, категорії й знижку"),
                         BotCommand(command="favorites", description="Мої збережені оголошення"),
                         BotCommand(command="stats", description="Ринкова ціна по моделі"),
                         BotCommand(command="status", description="Стан бази та моєї підписки"),

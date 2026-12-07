@@ -4,11 +4,13 @@ const initData = tg?.initData || "";
 const state = {
   authenticated: false,
   targets: [],
+  regions: [],
   priorityRegion: "Івано-Франківськ",
   subscriber: null,
   favoriteIds: new Set(),
   selectedTarget: "",
-  localOnlyFilter: false,
+  regionFilter: "",
+  sortMode: "newest",
   searchQuery: "",
   activeTab: "deals",
 };
@@ -23,6 +25,19 @@ function fmtPrice(val, currency = "UAH") {
   if (val == null) return "Договірна";
   const label = currency === "UAH" || currency === "грн" ? "грн" : currency;
   return `${Number(val).toLocaleString("uk-UA")} ${label}`;
+}
+
+function fmtRelativeTime(isoString) {
+  if (!isoString) return "";
+  const ms = Date.now() - new Date(isoString).getTime();
+  if (Number.isNaN(ms) || ms < 0) return "";
+  const mins = Math.floor(ms / 60000);
+  if (mins < 2) return "щойно";
+  if (mins < 60) return `${mins} хв тому`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours} год тому`;
+  const days = Math.floor(hours / 24);
+  return `${days} дн тому`;
 }
 
 function showToast(text) {
@@ -58,6 +73,17 @@ function openExternal(url) {
   else window.open(url, "_blank", "noopener,noreferrer");
 }
 
+function syncStatusPill() {
+  const pill = document.getElementById("status-pill");
+  if (state.authenticated && state.subscriber) {
+    pill.textContent = state.subscriber.is_active ? "Активний" : "Пауза";
+    pill.className = `pill ${state.subscriber.is_active ? "pill-gain" : "pill-neutral"}`;
+  } else {
+    pill.textContent = "24/7";
+    pill.className = "pill pill-neutral";
+  }
+}
+
 function switchTab(tabId) {
   state.activeTab = tabId;
   document.querySelectorAll(".tab-panel").forEach((el) => {
@@ -67,6 +93,23 @@ function switchTab(tabId) {
     btn.classList.toggle("active", btn.dataset.tab === tabId);
   });
   if (tabId === "favorites") loadFavorites();
+}
+
+function populateRegionSelects() {
+  const optionsHtml = [
+    `<option value="">🌐 Уся Україна</option>`,
+    ...state.regions.map(
+      (reg) => `<option value="${esc(reg)}">${esc(reg)}</option>`
+    ),
+  ].join("");
+
+  const dealsSelect = document.getElementById("deals-region");
+  const fltSelect = document.getElementById("flt-region");
+  dealsSelect.innerHTML = optionsHtml;
+  fltSelect.innerHTML = optionsHtml;
+
+  dealsSelect.value = state.regionFilter || "";
+  fltSelect.value = state.subscriber?.region_filter || "";
 }
 
 function renderTargetChips() {
@@ -96,11 +139,17 @@ function renderDealCard(deal, isFavList = false) {
     : `<div class="deal-thumb">OLX</div>`;
 
   const badges = [];
-  if (deal.is_local) badges.push(`<span class="pill pill-accent">${esc(deal.city || state.priorityRegion)}</span>`);
-  else if (deal.city) badges.push(`<span class="pill pill-neutral">${esc(deal.city)}</span>`);
-
+  if (deal.city) {
+    badges.push(
+      `<span class="pill ${deal.is_local ? "pill-accent" : "pill-neutral"}">${esc(deal.city)}</span>`
+    );
+  }
+  const rel = fmtRelativeTime(deal.first_seen_at || deal.added_at);
+  if (rel) {
+    badges.push(`<span class="pill pill-neutral">${esc(rel)}</span>`);
+  }
   if (deal.is_price_drop && deal.price_drop_percent) {
-    badges.push(`<span class="pill pill-gain">-${deal.price_drop_percent}%</span>`);
+    badges.push(`<span class="pill pill-gain">Знижка -${deal.price_drop_percent}%</span>`);
   }
   if (deal.discount_pct != null && deal.discount_pct >= 5) {
     badges.push(`<span class="pill pill-gain">Нижче ринку на ${deal.discount_pct}%</span>`);
@@ -154,15 +203,21 @@ function attachCardEvents(container, isFavList = false) {
 
 async function loadDeals() {
   const listEl = document.getElementById("deals-list");
-  const params = new URLSearchParams({ limit: "40" });
+  const params = new URLSearchParams({ limit: "40", sort: state.sortMode });
   if (state.searchQuery.trim()) params.set("q", state.searchQuery.trim());
   if (state.selectedTarget) params.set("target", state.selectedTarget);
-  if (state.localOnlyFilter) params.set("local_only", "true");
+  if (state.regionFilter) params.set("region", state.regionFilter);
 
   try {
     const data = await apiFetch(`/api/deals?${params.toString()}`);
     if (!data.deals.length) {
-      listEl.innerHTML = `<div class="empty-state">За вибраними параметрами угод поки немає. Моніторинг автоматично поповнює базу кожні 45 секунд.</div>`;
+      const msg =
+        state.sortMode === "best"
+          ? "Для вибраних фільтрів поки недостатньо вигідних угод із підтвердженою ринковою ціною. Переключіться на «Найновіші» або розширте регіон."
+          : state.sortMode === "drops"
+          ? "Свіжих знижень цін у цьому регіоні поки немає. Моніторинг триває."
+          : "За вибраними параметрами угод поки немає. Моніторинг автоматично оновлює базу щохвилини.";
+      listEl.innerHTML = `<div class="empty-state">${msg}</div>`;
       return;
     }
     listEl.innerHTML = data.deals.map((d) => renderDealCard(d, false)).join("");
@@ -246,7 +301,7 @@ async function runAnalytics(query) {
         </div>
         <div class="metric-card">
           <div class="metric-label">Потенційний профіт</div>
-          <div class="metric-value tabular">+${fmtPrice(s.estimated_margin)}</div>
+          <div class="metric-value tabular">+${fmtPrice(s.estimated_profit)}</div>
         </div>
         <div class="metric-card">
           <div class="metric-label">Діапазон цін</div>
@@ -266,13 +321,12 @@ async function runAnalytics(query) {
 function renderFilters() {
   const sub = state.subscriber || {
     is_active: true,
-    local_only: false,
+    region_filter: null,
     min_discount: 0,
     selected_targets: null,
   };
-  document.getElementById("flt-local-title").textContent = `Лише ${state.priorityRegion}`;
   document.getElementById("flt-active").checked = Boolean(sub.is_active);
-  document.getElementById("flt-local").checked = Boolean(sub.local_only);
+  document.getElementById("flt-region").value = sub.region_filter || "";
 
   const discVal = Number(sub.min_discount || 0);
   document.querySelectorAll("#flt-discount button").forEach((btn) => {
@@ -310,6 +364,7 @@ async function savePreferences(patch) {
       body: JSON.stringify(patch),
     });
     state.subscriber = res.subscriber;
+    syncStatusPill();
     renderFilters();
     tg?.HapticFeedback?.selectionChanged?.();
     showToast("Фільтри збережено");
@@ -328,22 +383,22 @@ async function bootstrap() {
     const data = await apiFetch("/api/bootstrap");
     state.authenticated = Boolean(data.authenticated);
     state.targets = data.targets || [];
+    state.regions = data.regions || [];
     state.priorityRegion = data.priority_region || "Івано-Франківськ";
     state.subscriber = data.subscriber || null;
     state.favoriteIds = new Set(data.favorite_ids || []);
+    if (state.subscriber?.region_filter) {
+      state.regionFilter = state.subscriber.region_filter;
+    }
 
     const subTitle = `${data.stats.total_offers} оголошень у базі · ${data.stats.active_subscribers} підписників`;
     document.getElementById("header-subtitle").textContent = subTitle;
-    document.getElementById("chip-local-only").textContent = `Лише ${state.priorityRegion}`;
-
-    const pill = document.getElementById("status-pill");
-    if (state.authenticated && state.subscriber) {
-      pill.textContent = state.subscriber.is_active ? "Активний" : "Пауза";
-      pill.className = `pill ${state.subscriber.is_active ? "pill-gain" : "pill-neutral"}`;
-    } else {
+    syncStatusPill();
+    if (!state.authenticated) {
       document.getElementById("preview-banner").classList.remove("hidden");
     }
 
+    populateRegionSelects();
     renderTargetChips();
     renderFilters();
     await loadDeals();
@@ -358,6 +413,16 @@ function bindEvents() {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
+  document.querySelectorAll("#deals-sort button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.sortMode = btn.dataset.sort;
+      document.querySelectorAll("#deals-sort button").forEach((b) => {
+        b.classList.toggle("active", b.dataset.sort === state.sortMode);
+      });
+      loadDeals();
+    });
+  });
+
   let searchTimer = null;
   document.getElementById("deals-search").addEventListener("input", (e) => {
     state.searchQuery = e.target.value;
@@ -365,15 +430,9 @@ function bindEvents() {
     searchTimer = setTimeout(loadDeals, 220);
   });
 
-  document.getElementById("chip-local-only").addEventListener("click", (e) => {
-    state.localOnlyFilter = !state.localOnlyFilter;
-    e.currentTarget.classList.toggle("active", state.localOnlyFilter);
+  document.getElementById("deals-region").addEventListener("change", (e) => {
+    state.regionFilter = e.target.value;
     loadDeals();
-  });
-
-  document.getElementById("chip-refresh").addEventListener("click", () => {
-    loadDeals();
-    showToast("Оновлено");
   });
 
   document.getElementById("stats-form").addEventListener("submit", (e) => {
@@ -392,8 +451,12 @@ function bindEvents() {
     savePreferences({ is_active: e.target.checked });
   });
 
-  document.getElementById("flt-local").addEventListener("change", (e) => {
-    savePreferences({ local_only: e.target.checked });
+  document.getElementById("flt-region").addEventListener("change", (e) => {
+    const chosen = e.target.value;
+    state.regionFilter = chosen;
+    document.getElementById("deals-region").value = chosen;
+    savePreferences({ region_filter: chosen });
+    loadDeals();
   });
 
   document.querySelectorAll("#flt-discount button").forEach((btn) => {
@@ -403,7 +466,10 @@ function bindEvents() {
   });
 
   document.getElementById("flt-reset").addEventListener("click", () => {
+    state.regionFilter = "";
+    document.getElementById("deals-region").value = "";
     savePreferences({ reset: true });
+    loadDeals();
   });
 }
 

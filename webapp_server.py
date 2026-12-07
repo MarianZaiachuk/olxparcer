@@ -17,6 +17,7 @@ from aiohttp import web
 from bot_handlers import is_chat_authorized
 from config import AppConfig
 from models import Offer
+from regions import UKRAINE_REGIONS
 from storage import Storage
 from valuation import DealValuator
 
@@ -114,6 +115,8 @@ def _enrich_offer_row(row: dict, valuator: DealValuator, favorite_ids: set[int])
         "estimated_profit": offer.estimated_profit,
         "liquidity_label": offer.liquidity_label,
         "deal_verdict": offer.deal_verdict,
+        "created_time": row.get("created_time"),
+        "first_seen_at": row.get("first_seen_at"),
         "last_seen_at": row.get("last_seen_at"),
         "is_favorite": offer.id in favorite_ids,
     }
@@ -204,6 +207,7 @@ def create_webapp(
                     "user": auth["user"],
                     "subscriber": sub,
                     "targets": target_names,
+                    "regions": UKRAINE_REGIONS,
                     "priority_region": config.regions.priority_region_name,
                     "stats": stats,
                     "favorite_ids": fav_ids,
@@ -218,6 +222,7 @@ def create_webapp(
                 "user": None,
                 "subscriber": None,
                 "targets": target_names,
+                "regions": UKRAINE_REGIONS,
                 "priority_region": config.regions.priority_region_name,
                 "stats": stats,
                 "favorite_ids": [],
@@ -235,20 +240,45 @@ def create_webapp(
 
         query = request.query.get("q", "").strip() or None
         target = request.query.get("target", "").strip() or None
+        region = request.query.get("region", "").strip() or None
         local_only = request.query.get("local_only", "").lower() in {"1", "true", "yes"}
+        sort = request.query.get("sort", "newest").strip().lower()
+        if sort not in {"best", "newest", "drops", "cheapest"}:
+            sort = "newest"
+
         try:
-            limit = int(request.query.get("limit", "40"))
+            limit = max(1, min(int(request.query.get("limit", "40")), 100))
         except ValueError:
             limit = 40
 
-        rows = storage.get_recent_offers(
-            limit=limit,
-            query=query,
-            target_name=target,
-            local_only=local_only,
-        )
-        deals = [_enrich_offer_row(row, valuator, fav_ids) for row in rows]
-        return web.json_response({"deals": deals, "count": len(deals)})
+        if sort == "best":
+            rows = storage.get_recent_offers(
+                limit=250,
+                query=query,
+                target_name=target,
+                local_only=local_only,
+                region_filter=region,
+                sort="newest",
+            )
+            enriched = [_enrich_offer_row(row, valuator, fav_ids) for row in rows]
+            discounted = [d for d in enriched if d["discount_pct"] is not None and d["discount_pct"] > 0]
+            discounted.sort(
+                key=lambda d: (d["discount_pct"] or 0.0, d["estimated_profit"] or 0),
+                reverse=True,
+            )
+            deals = discounted[:limit]
+        else:
+            rows = storage.get_recent_offers(
+                limit=limit,
+                query=query,
+                target_name=target,
+                local_only=local_only,
+                region_filter=region,
+                sort=sort,
+            )
+            deals = [_enrich_offer_row(row, valuator, fav_ids) for row in rows]
+
+        return web.json_response({"deals": deals, "count": len(deals), "sort": sort})
 
     async def handle_get_favorites(request: web.Request) -> web.Response:
         auth = _authenticate(request)
@@ -323,6 +353,18 @@ def create_webapp(
                 reset_targets = True
                 normalized_targets = None
 
+        region_filter: str | None = None
+        clear_region = reset
+        if not reset and "region_filter" in payload:
+            raw_region = payload.get("region_filter")
+            if raw_region is None or str(raw_region).strip() == "":
+                clear_region = True
+            else:
+                candidate = str(raw_region).strip()
+                if candidate not in UKRAINE_REGIONS:
+                    return web.json_response({"detail": "Unsupported region_filter"}, status=400)
+                region_filter = candidate
+
         is_active = payload.get("is_active")
         local_only = False if reset else payload.get("local_only")
         min_discount = 0.0 if reset else payload.get("min_discount")
@@ -331,6 +373,8 @@ def create_webapp(
             auth["chat_id"],
             is_active=(bool(is_active) if is_active is not None else None),
             local_only=(bool(local_only) if local_only is not None else None),
+            region_filter=region_filter,
+            clear_region=clear_region,
             min_discount=(float(min_discount) if min_discount is not None else None),
             selected_targets=normalized_targets,
             reset_targets=reset_targets,
