@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="uk">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>OLX Deal Sniper</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-header">
+        <div class="brand-row">
+          <div>
+            <div class="brand-title">OLX Deal Sniper</div>
+            <div id="header-subtitle" class="brand-subtitle">Завантаження бази...</div>
+          </div>
+          <span id="status-pill" class="pill pill-neutral">24/7</span>
+        </div>
+        <div id="preview-banner" class="preview-banner hidden">
+          Режим попереднього перегляду в браузері. Щоб зберігати фільтри й обране, відкрийте сервіс через Telegram.
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- TAB 1: DEALS -->
+        <section id="tab-deals" class="tab-panel active">
+          <div class="controls-card">
+            <div class="search-row">
+              <input
+                id="deals-search"
+                type="search"
+                class="input"
+                placeholder="Пошук моделі або міста (напр. iPhone 15)..."
+              />
+            </div>
+            <div class="chip-strip" id="target-chips"></div>
+            <div class="chip-strip secondary-strip">
+              <button type="button" id="chip-local-only" class="chip">
+                Лише пріоритетний регіон
+              </button>
+              <button type="button" id="chip-refresh" class="chip">
+                Оновити стрічку
+              </button>
+            </div>
+          </div>
+
+          <div id="deals-list" class="deals-list"></div>
+        </section>
+
+        <!-- TAB 2: FAVORITES -->
+        <section id="tab-favorites" class="tab-panel">
+          <div id="favorites-list" class="deals-list"></div>
+        </section>
+
+        <!-- TAB 3: ANALYTICS -->
+        <section id="tab-analytics" class="tab-panel">
+          <div class="controls-card">
+            <form id="stats-form" class="stats-form">
+              <input
+                id="stats-input"
+                type="text"
+                class="input"
+                placeholder="Введіть модель (напр. iphone 14)"
+              />
+              <button type="submit" class="btn-primary">Оцінити</button>
+            </form>
+            <div class="chip-strip">
+              <button type="button" class="chip quick-model" data-model="iphone 14">iPhone 14</button>
+              <button type="button" class="chip quick-model" data-model="macbook m1">MacBook M1</button>
+              <button type="button" class="chip quick-model" data-model="playstation 5">PS5</button>
+              <button type="button" class="chip quick-model" data-model="steam deck">Steam Deck</button>
+              <button type="button" class="chip quick-model" data-model="ecoflow">EcoFlow</button>
+            </div>
+          </div>
+          <div id="analytics-result" class="analytics-result"></div>
+        </section>
+
+        <!-- TAB 4: FILTERS -->
+        <section id="tab-filters" class="tab-panel">
+          <div class="settings-card">
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">Сповіщення у Telegram</div>
+                <div class="setting-desc">Надсилати нові угоди та зниження ціни</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="flt-active" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-title" id="flt-local-title">Лише локальний регіон</div>
+                <div class="setting-desc">Оголошення для особистого огляду</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="flt-local" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-title">Мінімальна знижка від ринку</div>
+              <div class="segmented" id="flt-discount">
+                <button type="button" data-disc="0">Усі (≥ 0%)</button>
+                <button type="button" data-disc="10">від -10%</button>
+                <button type="button" data-disc="20">від -20%</button>
+              </div>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-title">Категорії моніторингу</div>
+              <div id="flt-targets" class="target-grid"></div>
+            </div>
+
+            <div class="settings-actions">
+              <button type="button" id="flt-reset" class="btn-secondary">Скинути фільтри</button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <div id="toast" class="toast hidden"></div>
+
+      <nav class="bottom-nav" aria-label="Навігація">
+        <button type="button" class="nav-btn active" data-tab="deals">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+          <span>Угоди</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="favorites">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+          <span>Обране</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="analytics">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          <span>Аналітика</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="filters">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+          <span>Фільтри</span>
+        </button>
+      </nav>
+    </div>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

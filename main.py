@@ -19,7 +19,7 @@ if sys.platform == "win32":
         pass
 
 from aiogram import Dispatcher
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, MenuButtonWebApp, WebAppInfo
 
 from bot_handlers import create_bot_router
 from config import AppConfig, load_config
@@ -28,6 +28,7 @@ from notifier import TelegramNotifier
 from scraper import OLXScraper
 from storage import Storage
 from valuation import DealValuator
+from webapp_server import create_webapp, start_webapp_server
 
 logging.basicConfig(
     level=logging.INFO,
@@ -62,6 +63,7 @@ class DealSniper:
 
         self.dp: Dispatcher | None = None
         self.bot_task: asyncio.Task | None = None
+        self.webapp_runner = None
 
         if self.notifier.is_configured and self.notifier.bot and not self.dry_run:
             allowed_chat_id = None if config.telegram.public_access else config.telegram.chat_id
@@ -75,6 +77,7 @@ class DealSniper:
                     targets=config.searches,
                     admin_chat_id=self.admin_chat_id,
                     priority_region_name=config.regions.priority_region_name,
+                    webapp_url=config.telegram.webapp_url,
                 )
             )
 
@@ -94,6 +97,13 @@ class DealSniper:
             f"{stats['active_subscribers']}/{stats['total_subscribers']} активних підписників."
         )
 
+        if not self.dry_run:
+            webapp = create_webapp(self.storage, self.valuator, self.config)
+            self.webapp_runner = await start_webapp_server(
+                webapp,
+                port=self.config.telegram.webapp_port,
+            )
+
         if not self.dry_run and self.notifier.is_configured and self.notifier.bot:
             try:
                 await self.notifier.bot.set_my_commands(
@@ -108,6 +118,13 @@ class DealSniper:
                         BotCommand(command="help", description="Довідка по командах"),
                     ]
                 )
+                if self.config.telegram.webapp_url:
+                    await self.notifier.bot.set_chat_menu_button(
+                        menu_button=MenuButtonWebApp(
+                            text="OLX App",
+                            web_app=WebAppInfo(url=self.config.telegram.webapp_url),
+                        )
+                    )
             except Exception as cmd_err:  # noqa: BLE001
                 logger.warning(f"Не вдалося оновити меню команд Telegram: {cmd_err}")
 
@@ -148,7 +165,7 @@ class DealSniper:
                 logger.debug(f"Пропуск ID {offer.id} ('{offer.title}'): {reason}")
                 continue
 
-            is_new, _old_price = self.storage.check_and_update(offer)
+            is_new, _old_price = self.storage.check_and_update(offer, target_name=target.name)
 
             if is_first_run and not self.config.monitoring.notify_on_startup:
                 continue
@@ -273,6 +290,9 @@ class DealSniper:
                 await self.bot_task
             except asyncio.CancelledError:
                 pass
+
+        if self.webapp_runner:
+            await self.webapp_runner.cleanup()
 
         await self.scraper.close()
         await self.notifier.close()

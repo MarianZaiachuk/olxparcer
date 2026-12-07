@@ -8,6 +8,7 @@
 
 ## Features
 
+- Built-in Telegram Mini App (`OLX App` menu button): live deals feed with search and photos, synced bookmarks, model market analytics, and visual filter controls secured by HMAC-SHA256 `initData` verification.
 - Public multi-user Telegram onboarding (`PUBLIC_ACCESS=true`): any user can subscribe via `/start`, customize their own alert rules, and keep private bookmarks.
 - Interactive per-user `/filters`: toggle search categories, priority-region-only vs all Ukraine, and minimum market discount threshold (`0%`, `10%`, `20%`).
 - Resilient broadcasting: handles Telegram rate limits (`RetryAfter`) and automatically deactivates subscribers who blocked the bot.

@@ -19,6 +19,8 @@ class TelegramConfig(BaseModel):
     chat_id: str = Field(default="")
     admin_chat_id: str = Field(default="")
     public_access: bool = True
+    webapp_url: str = Field(default="")
+    webapp_port: int = Field(default=8080)
 
 
 class MonitoringConfig(BaseModel):
@@ -82,6 +84,8 @@ def load_config(config_path: str = "config.yaml") -> AppConfig:
     env_admin_id = os.getenv("TELEGRAM_ADMIN_CHAT_ID")
     env_public = os.getenv("PUBLIC_ACCESS")
     env_db_path = os.getenv("DATABASE_PATH")
+    env_webapp_url = os.getenv("WEBAPP_URL")
+    env_port = os.getenv("PORT")
 
     if env_token:
         config.telegram.bot_token = env_token.strip()
@@ -94,6 +98,12 @@ def load_config(config_path: str = "config.yaml") -> AppConfig:
 
     if env_public is not None:
         config.telegram.public_access = env_public.strip().lower() not in {"0", "false", "no"}
+
+    if env_webapp_url and env_webapp_url.strip():
+        config.telegram.webapp_url = env_webapp_url.strip().rstrip("/")
+
+    if env_port and env_port.strip().isdigit():
+        config.telegram.webapp_port = int(env_port.strip())
 
     if env_db_path and env_db_path.strip():
         config.database.path = env_db_path.strip()

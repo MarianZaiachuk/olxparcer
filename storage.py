@@ -47,11 +47,22 @@ class Storage:
                     url TEXT,
                     city TEXT,
                     region TEXT,
+                    photo_url TEXT,
+                    target_name TEXT,
+                    is_local INTEGER NOT NULL DEFAULT 0,
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL
                 )
                 """
             )
+            cursor.execute("PRAGMA table_info(seen_offers)")
+            offer_columns = {row["name"] for row in cursor.fetchall()}
+            if "photo_url" not in offer_columns:
+                cursor.execute("ALTER TABLE seen_offers ADD COLUMN photo_url TEXT")
+            if "target_name" not in offer_columns:
+                cursor.execute("ALTER TABLE seen_offers ADD COLUMN target_name TEXT")
+            if "is_local" not in offer_columns:
+                cursor.execute("ALTER TABLE seen_offers ADD COLUMN is_local INTEGER NOT NULL DEFAULT 0")
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS price_history (
@@ -298,6 +309,51 @@ class Storage:
             )
             conn.commit()
 
+    def update_subscriber_preferences(
+        self,
+        chat_id: int,
+        *,
+        is_active: bool | None = None,
+        local_only: bool | None = None,
+        min_discount: float | None = None,
+        selected_targets: list[str] | None = None,
+        reset_targets: bool = False,
+    ) -> dict | None:
+        """Atomically update subscriber preferences from the Mini App."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM subscribers WHERE chat_id = ?", (chat_id,))
+            existing = cursor.fetchone()
+            if existing is None:
+                return None
+
+            next_active = existing["is_active"] if is_active is None else (1 if is_active else 0)
+            next_local = existing["local_only"] if local_only is None else (1 if local_only else 0)
+            next_discount = (
+                float(existing["min_discount"] or 0.0)
+                if min_discount is None
+                else max(0.0, float(min_discount))
+            )
+            if reset_targets:
+                next_targets = None
+            elif selected_targets is None:
+                next_targets = existing["selected_targets"]
+            else:
+                next_targets = json.dumps(selected_targets, ensure_ascii=False)
+
+            cursor.execute(
+                """
+                UPDATE subscribers
+                SET is_active = ?, local_only = ?, min_discount = ?, selected_targets = ?, updated_at = ?
+                WHERE chat_id = ?
+                """,
+                (next_active, next_local, next_discount, next_targets, now_iso, chat_id),
+            )
+            conn.commit()
+            cursor.execute("SELECT * FROM subscribers WHERE chat_id = ?", (chat_id,))
+            return self._row_to_subscriber(cursor.fetchone())
+
     @staticmethod
     def subscriber_matches_offer(subscriber: dict, offer: Offer, target_name: str) -> bool:
         """Evaluates whether an offer passes the given subscriber's personal preferences."""
@@ -314,7 +370,7 @@ class Storage:
         min_discount = float(subscriber.get("min_discount") or 0.0)
         return min_discount <= 0 or (offer.discount_pct is not None and offer.discount_pct >= min_discount)
 
-    def check_and_update(self, offer: Offer) -> tuple[bool, int | None]:
+    def check_and_update(self, offer: Offer, target_name: str | None = None) -> tuple[bool, int | None]:
         """
         Processes an offer:
         - If new: inserts into DB and returns (True, None).
@@ -323,6 +379,7 @@ class Storage:
         - If seen before with same price: updates timestamp and returns (False, None).
         """
         now_iso = datetime.now(UTC).isoformat()
+        local_flag = 1 if offer.is_local else 0
 
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -333,8 +390,8 @@ class Storage:
                 cursor.execute(
                     """
                     INSERT INTO seen_offers (
-                        id, title, price, currency, url, city, region, first_seen_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        id, title, price, currency, url, city, region, photo_url, target_name, is_local, first_seen_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         offer.id,
@@ -344,6 +401,9 @@ class Storage:
                         offer.url,
                         offer.city,
                         offer.region,
+                        offer.photo_url,
+                        target_name,
+                        local_flag,
                         now_iso,
                         now_iso,
                     ),
@@ -365,10 +425,13 @@ class Storage:
                     cursor.execute(
                         """
                         UPDATE seen_offers
-                        SET price = ?, last_seen_at = ?, title = ?
+                        SET price = ?, last_seen_at = ?, title = ?,
+                            photo_url = COALESCE(?, photo_url),
+                            target_name = COALESCE(?, target_name),
+                            is_local = ?
                         WHERE id = ?
                         """,
-                        (offer.price, now_iso, offer.title, offer.id),
+                        (offer.price, now_iso, offer.title, offer.photo_url, target_name, local_flag, offer.id),
                     )
                     conn.commit()
                     offer.is_price_drop = True
@@ -379,20 +442,76 @@ class Storage:
                     cursor.execute(
                         """
                         UPDATE seen_offers
-                        SET price = ?, last_seen_at = ?, title = ?
+                        SET price = ?, last_seen_at = ?, title = ?,
+                            photo_url = COALESCE(?, photo_url),
+                            target_name = COALESCE(?, target_name),
+                            is_local = ?
                         WHERE id = ?
                         """,
-                        (offer.price, now_iso, offer.title, offer.id),
+                        (offer.price, now_iso, offer.title, offer.photo_url, target_name, local_flag, offer.id),
                     )
                     conn.commit()
                     return False, None
 
             cursor.execute(
-                "UPDATE seen_offers SET last_seen_at = ? WHERE id = ?",
-                (now_iso, offer.id),
+                """
+                UPDATE seen_offers
+                SET last_seen_at = ?,
+                    photo_url = COALESCE(?, photo_url),
+                    target_name = COALESCE(?, target_name),
+                    is_local = ?
+                WHERE id = ?
+                """,
+                (now_iso, offer.photo_url, target_name, local_flag, offer.id),
             )
             conn.commit()
             return False, None
+
+    def get_recent_offers(
+        self,
+        limit: int = 40,
+        query: str | None = None,
+        target_name: str | None = None,
+        local_only: bool = False,
+    ) -> list[dict]:
+        """Returns recent tracked offers optionally filtered by search text, target category, or locality."""
+        conditions: list[str] = ["s.price IS NOT NULL"]
+        params: list[object] = []
+
+        if query:
+            for word in [w.strip().lower() for w in query.split() if len(w.strip()) >= 2]:
+                conditions.append("ulower(s.title) LIKE ?")
+                params.append(f"%{word}%")
+
+        if target_name:
+            conditions.append("s.target_name = ?")
+            params.append(target_name)
+
+        if local_only:
+            conditions.append("s.is_local = 1")
+
+        where_sql = " AND ".join(conditions)
+        sql = f"""
+            SELECT s.id, s.title, s.price, s.currency, s.url, s.city, s.region,
+                   s.photo_url, s.target_name, s.is_local, s.first_seen_at, s.last_seen_at,
+                   (
+                       SELECT ph.old_price
+                       FROM price_history ph
+                       WHERE ph.offer_id = s.id
+                       ORDER BY ph.id DESC
+                       LIMIT 1
+                   ) AS old_price
+            FROM seen_offers s
+            WHERE {where_sql}
+            ORDER BY s.last_seen_at DESC, s.id DESC
+            LIMIT ?
+        """
+        params.append(max(1, min(int(limit), 100)))
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(sql, params)
+            return [dict(row) for row in cursor.fetchall()]
 
     def get_offer_by_id(self, offer_id: int) -> dict | None:
         """Retrieves a single offer by ID."""

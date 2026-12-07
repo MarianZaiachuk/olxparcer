@@ -15,6 +15,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
     User,
+    WebAppInfo,
 )
 
 from models import SearchTarget
@@ -66,6 +67,7 @@ def create_bot_router(
     targets: list[SearchTarget] | None = None,
     admin_chat_id: str | None = None,
     priority_region_name: str = "Івано-Франківськ",
+    webapp_url: str | None = None,
 ) -> Router:
     router = Router()
     deal_valuator = valuator or DealValuator(storage)
@@ -100,8 +102,18 @@ def create_bot_router(
 
     def _build_main_keyboard(sub: dict) -> InlineKeyboardMarkup:
         toggle_label = "⏸ Пауза сповіщень" if sub["is_active"] else "▶️ Увімкнути сповіщення"
-        return InlineKeyboardMarkup(
-            inline_keyboard=[
+        rows: list[list[InlineKeyboardButton]] = []
+        if webapp_url and webapp_url.strip():
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="📱 Відкрити Mini App",
+                        web_app=WebAppInfo(url=webapp_url.strip()),
+                    )
+                ]
+            )
+        rows.extend(
+            [
                 [
                     InlineKeyboardButton(text="⚙️ Мої фільтри", callback_data="menu:filters"),
                     InlineKeyboardButton(text=toggle_label, callback_data="sub:toggle"),
@@ -112,6 +124,7 @@ def create_bot_router(
                 ],
             ]
         )
+        return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _build_home_text(sub: dict) -> str:
         state_line = "🟢 Активна" if sub["is_active"] else "⏸ На паузі"
