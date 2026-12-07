@@ -82,12 +82,23 @@ async def test_webapp_endpoints_and_auth():
             ),
             target_name="Apple iPhone",
         )
+        storage.check_and_update(
+            Offer(
+                id=4,
+                title="iPhone 14 256GB",
+                url="https://olx.ua/4",
+                price=24000,
+                city="Одеса",
+                region="Одеська область",
+            ),
+            target_name="Apple iPhone",
+        )
 
         app = create_webapp(storage, valuator, cfg)
         async with TestClient(TestServer(app)) as client:
             health = await client.get("/health")
             assert health.status == 200
-            assert (await health.json())["offers"] == 3
+            assert (await health.json())["offers"] == 4
 
             index_res = await client.get("/")
             assert index_res.status == 200
@@ -143,6 +154,7 @@ async def test_webapp_endpoints_and_auth():
             stats_json = await stats_res.json()
             assert stats_json["found"] is True
             assert stats_json["stats"]["sample_count"] == 3
+            assert stats_json["stats"]["model_label"] == "iPhone 14"
 
             pref_res = await client.put(
                 "/api/preferences",
@@ -167,6 +179,9 @@ async def test_webapp_endpoints_and_auth():
             assert best_json["sort"] == "best"
             assert best_json["count"] >= 1
             assert best_json["deals"][0]["discount_pct"] > 0
+            assert best_json["deals"][0]["model_key"] == "iphone 14"
+            assert best_json["deals"][0]["model_label"] == "iPhone 14"
+            assert best_json["deals"][0]["market_sample_count"] == 3
 
             region_res = await client.get("/api/deals?region=%D0%9A%D0%B8%D1%97%D0%B2%D1%81%D1%8C%D0%BA%D0%B0%20%D0%BE%D0%B1%D0%BB%D0%B0%D1%81%D1%82%D1%8C")
             assert region_res.status == 200

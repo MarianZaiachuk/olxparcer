@@ -155,13 +155,24 @@ function renderDealCard(deal, isFavList = false) {
     badges.push(`<span class="pill pill-gain">Нижче ринку на ${deal.discount_pct}%</span>`);
   }
 
-  const valuationHtml =
-    deal.market_price != null
-      ? `<div class="deal-valuation">
-           <span>Ринок: ~${fmtPrice(deal.market_price, deal.currency)}</span>
-           <span>${deal.estimated_profit > 0 ? `Профіт +${fmtPrice(deal.estimated_profit, deal.currency)}` : esc(deal.liquidity_label || "")}</span>
-         </div>`
-      : "";
+  let valuationHtml = "";
+  if (deal.market_price != null) {
+    const modelPrefix = deal.model_label ? `${esc(deal.model_label)} · ` : "";
+    const sampleNote = deal.market_sample_count ? ` (${deal.market_sample_count} шт.)` : "";
+    const rightText =
+      deal.estimated_profit > 0
+        ? `Профіт +${fmtPrice(deal.estimated_profit, deal.currency)}`
+        : esc(deal.liquidity_label || "");
+    valuationHtml = `<div class="deal-valuation">
+      <span>${modelPrefix}Ринок${sampleNote}: ~${fmtPrice(deal.market_price, deal.currency)}</span>
+      <span>${rightText}</span>
+    </div>`;
+  } else if (deal.model_label) {
+    valuationHtml = `<div class="deal-valuation">
+      <span>${esc(deal.model_label)}</span>
+      <span>Збір ринку (${deal.market_sample_count || 0}/3)</span>
+    </div>`;
+  }
 
   const oldPriceHtml =
     deal.old_price && deal.price && deal.old_price > deal.price

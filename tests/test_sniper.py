@@ -11,6 +11,7 @@ import pytest
 from bot_handlers import is_chat_authorized, parse_offer_id
 from config import load_config
 from filter import DealFilter
+from model_classifier import extract_model_key, format_model_label
 from models import Offer, SearchTarget
 from notifier import TelegramNotifier
 from regions import offer_matches_region
@@ -209,11 +210,15 @@ def test_storage_market_statistics():
 
         stats = storage.get_market_statistics("iphone 14")
         assert stats is not None
-        assert stats["sample_count"] == 4
+        assert stats["model_key"] == "iphone 14"
+        assert stats["sample_count"] == 3
         assert stats["min_price"] == 20000
-        assert stats["max_price"] == 28000
-        assert stats["median_price"] == 23500
+        assert stats["max_price"] == 25000
+        assert stats["median_price"] == 22000
         assert stats["target_buy_price"] < stats["median_price"]
+
+        pro_stats = storage.get_market_statistics("iphone 14 pro")
+        assert pro_stats is None
 
 
 def test_scraper_build_params():
@@ -520,3 +525,128 @@ def test_get_recent_offers_orders_by_first_seen():
 
         rows = storage.get_recent_offers(limit=10, sort="newest")
         assert [r["id"] for r in rows] == [2, 1]
+
+
+def test_model_classifier_ecoflow_and_spam_guards():
+    assert extract_model_key("Ecoflow river 3, 245 wh, 600W") == "ecoflow river 3"
+    assert extract_model_key("Ecoflow river 3 plus, 1200W, 286Wh ІДЕАЛ") == "ecoflow river 3 plus"
+    assert extract_model_key("Зарядна станція EcoFlow River 3 Max  572Wh") == "ecoflow river 3 max"
+    assert (
+        extract_model_key("зярядна станція Ecoflow River 3 max Plus 858 вт/год 600 вт")
+        == "ecoflow river 3 max plus"
+    )
+    assert extract_model_key("Зарядна станція Ecoflow River 2") == "ecoflow river 2"
+    assert extract_model_key("Зарядна станція EcoFlow RIVER 2 Pro") == "ecoflow river 2 pro"
+    assert extract_model_key("EcoFlow river 2pro") == "ecoflow river 2 pro"
+    assert extract_model_key("Зарядна станція EcoFlow River 2 Max") == "ecoflow river 2 max"
+    assert extract_model_key("Зарядна станція EcoFlow DELTA 2") == "ecoflow delta 2"
+    assert (
+        extract_model_key("Зарядна станція EcoFlow DELTA 3 Classic 1024 Вт·год 1800 Вт LiFePO4")
+        == "ecoflow delta 3 classic"
+    )
+    assert extract_model_key("EcoFlow delta 2 extra battery") == "ecoflow delta 2 extra battery"
+    assert (
+        extract_model_key("Додаткова батарея EcoFlow Smart Extra Battery для газонокосарки EcoFlow Blade")
+        is None
+    )
+    assert (
+        extract_model_key("Нова зарядна станція Aferiy AF-P010 800 Вт, 512 Вт/год, ДБЖ! Рівня EcoFlow")
+        is None
+    )
+    assert (
+        extract_model_key("Нова станція Oukitel P800E 800Вт 512 Вт-год LiFePO4 ДБЖ ecoflow")
+        is None
+    )
+
+
+def test_model_classifier_apple_and_consoles():
+    assert extract_model_key("iPhone 14 128GB Blue") == "iphone 14"
+    assert extract_model_key("iPhone 14 plus") == "iphone 14 plus"
+    assert extract_model_key("Айфон 16 про 256") == "iphone 16 pro"
+    assert extract_model_key("IPhone 16pro в ідеальному стані! 128ГБ") == "iphone 16 pro"
+    assert extract_model_key("Телефон İPhone 16 Pro") == "iphone 16 pro"
+    assert extract_model_key("Іphone 16 pro max Андроид") is None
+    assert extract_model_key("Apple Iphone 17 Air 256 Gb") == "iphone 17 air"
+    assert extract_model_key("Iphone 17 256 GB Black") == "iphone 17"
+
+    assert extract_model_key("MacBook Air M1 2020 13.3” 8/256 GB Space Gray") == "macbook air m1"
+    assert extract_model_key("MacBook Pro 14 2021 M1 Pro 16GB RAM 512GB SSD") == "macbook pro 14 m1 pro"
+    assert extract_model_key("MacBook Pro 16’ 2019 Intel i9 64GB RAM 1TB SSD") == "macbook pro 16 intel"
+    assert extract_model_key("техника ноутбук") is None
+
+    assert extract_model_key("iPad Pro 12.9 M1 128gb WiFi") == "ipad pro 12.9 m1"
+    assert extract_model_key("Планшет Apple iPad Pro 12.9 A1584, 256 GB") == "ipad pro 12.9 legacy"
+    assert extract_model_key("iPad Air 5 10.9 64Gb M1 2023") == "ipad air m1"
+    assert extract_model_key("Продам Apple iPad A16") == "ipad 11"
+
+    assert extract_model_key("Apple Watch SE 3 40mm Midnight Aluminum Case") == "apple watch se 3"
+    assert extract_model_key("epple watch 8, 45 мм, епл воч 8") == "apple watch 8"
+    assert extract_model_key("Apple AirPods Max USB-C (2024), Starlight") == "airpods max 2"
+    assert extract_model_key("Прoдaм Sony РlаyStаtiоn 5 с дисководoм") == "ps5"
+    assert extract_model_key("Steam Deck OLED 512GB") == "steam deck oled"
+    assert format_model_label("ecoflow river 3 plus") == "EcoFlow River 3 Plus"
+
+
+def test_deal_valuator_strict_per_model_isolation():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        storage = Storage(str(Path(tmpdir) / "val_iso.db"))
+        valuator = DealValuator(storage)
+
+        # 3 River 2 Max offers (~18000), 3 River 3 Plus offers (~16000), only 1 River 3 offer
+        seed_offers = [
+            Offer(id=1, title="Зарядна станція EcoFlow River 2 Max", url="u1", price=17500),
+            Offer(id=2, title="Зарядна станція EcoFlow River 2 Max", url="u2", price=18000),
+            Offer(id=3, title="Зарядна станція EcoFlow River 2 Max", url="u3", price=18500),
+            Offer(id=4, title="Ecoflow river 3 plus 286Wh", url="u4", price=15500),
+            Offer(id=5, title="Ecoflow river 3 plus 1200W", url="u5", price=16000),
+            Offer(id=6, title="EcoFlow RIVER 3 Plus LiFePO4", url="u6", price=16500),
+        ]
+        for off in seed_offers:
+            storage.check_and_update(off)
+
+        river3 = Offer(id=10, title="Ecoflow river 3, 245 wh, 600W", url="u10", price=12400)
+        val_r3 = valuator.evaluate(river3)
+        assert val_r3 is None
+        assert river3.model_key == "ecoflow river 3"
+        assert river3.model_label == "EcoFlow River 3"
+        assert river3.market_sample_count == 0
+
+        river3_plus = Offer(id=11, title="Ecoflow river 3 plus, 1200W, 286Wh", url="u11", price=14800)
+        val_r3p = valuator.evaluate(river3_plus)
+        assert val_r3p is not None
+        assert val_r3p.model_key == "ecoflow river 3 plus"
+        assert val_r3p.market_price == 16000
+        assert val_r3p.sample_count == 3
+
+
+def test_storage_backfills_model_key_on_legacy_db():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = str(Path(tmpdir) / "backfill.db")
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE seen_offers (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                price INTEGER,
+                currency TEXT,
+                url TEXT,
+                city TEXT,
+                region TEXT,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            );
+            INSERT INTO seen_offers VALUES (1, 'Ecoflow river 3, 245 wh', 12400, 'UAH', 'u1', 'Косів', 'Івано-Франківська область', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO seen_offers VALUES (2, 'Ecoflow river 3 plus, 286Wh', 14800, 'UAH', 'u2', 'Косів', 'Івано-Франківська область', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO seen_offers VALUES (3, 'Ecoflow river 3 plus 1200W', 15200, 'UAH', 'u3', 'Київ', 'Київська область', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        storage = Storage(db_path)
+        stats_plus = storage.get_model_market_statistics("ecoflow river 3 plus", min_samples=2)
+        assert stats_plus is not None
+        assert stats_plus["sample_count"] == 2
+        assert stats_plus["median_price"] == 15000
+        assert storage.get_model_market_statistics("ecoflow river 3", min_samples=2) is None

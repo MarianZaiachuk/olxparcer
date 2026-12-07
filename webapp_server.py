@@ -19,7 +19,7 @@ from config import AppConfig
 from models import Offer
 from regions import UKRAINE_REGIONS
 from storage import Storage
-from valuation import DealValuator
+from valuation import DealValuator, format_model_label
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +109,9 @@ def _enrich_offer_row(row: dict, valuator: DealValuator, favorite_ids: set[int])
         "is_price_drop": offer.is_price_drop,
         "old_price": offer.old_price,
         "price_drop_percent": offer.price_drop_percent,
+        "model_key": offer.model_key,
+        "model_label": offer.model_label,
+        "market_sample_count": offer.market_sample_count,
         "market_price": offer.market_price,
         "discount_pct": offer.discount_pct,
         "resale_price": offer.resale_price,
@@ -326,6 +329,8 @@ def create_webapp(
         _, liquidity_label = valuator.estimate_liquidity(query)
         stats["quick_resale_price"] = round(stats["median_price"] * 0.94)
         stats["liquidity_label"] = liquidity_label
+        if stats.get("model_key"):
+            stats["model_label"] = format_model_label(stats["model_key"])
         return web.json_response({"found": True, "query": query, "stats": stats})
 
     async def handle_update_preferences(request: web.Request) -> web.Response:

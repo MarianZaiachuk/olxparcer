@@ -2,15 +2,33 @@
 Automated deal valuation, liquidity scoring, and resale profit estimation engine.
 """
 
+from __future__ import annotations
+
 import re
 
 from pydantic import BaseModel
 
+from model_classifier import (
+    clean_title_for_stats,
+    extract_model_key,
+    format_model_label,
+)
 from models import Offer
 from storage import Storage
 
+__all__ = [
+    "DealValuation",
+    "DealValuator",
+    "clean_title_for_stats",
+    "extract_model_key",
+    "format_model_label",
+]
+
 
 class DealValuation(BaseModel):
+    model_key: str | None = None
+    model_label: str | None = None
+    sample_count: int = 0
     market_price: int
     discount_pct: float
     quick_resale_price: int
@@ -27,7 +45,7 @@ HIGH_LIQUIDITY_PATTERNS = [
     (r"\bplaystation\s*5\b|\bps5\b", 9.5, "Дуже висока 🚀 (1-3 дні)"),
     (r"\bplaystation\s*4\b|\bps4\b", 8.7, "Висока ⚡ (2-4 дні)"),
     (r"\bsteam\s*deck\b", 9.0, "Висока ⚡ (2-4 дні)"),
-    (r"\bmacbook\s*(air|pro)?\s*(m[1-4])\b", 9.1, "Висока ⚡ (2-5 днів)"),
+    (r"\bmacbook\s*(air|pro)?\s*(m[1-5])\b", 9.1, "Висока ⚡ (2-5 днів)"),
     (r"\becoflow\b|\bbluetti\b", 9.3, "Дуже висока 🔥 (1-3 дні)"),
     (r"\bairpods\s*pro\b|\bairpods\s*max\b", 9.2, "Висока ⚡ (1-3 дні)"),
     (r"\bnintendo\s*switch\s*oled\b", 8.8, "Висока ⚡ (3-5 днів)"),
@@ -35,85 +53,6 @@ HIGH_LIQUIDITY_PATTERNS = [
     (r"\bipad\s*(air|pro|mini)?\b", 8.2, "Середня-висока ⚖️ (4-7 днів)"),
     (r"\bapple\s*watch\b", 7.8, "Середня ⚖️ (5-8 днів)"),
 ]
-
-TITLE_NOISE_WORDS = {
-    "продам",
-    "продаю",
-    "продаж",
-    "новий",
-    "нова",
-    "нове",
-    "б",
-    "в",
-    "бу",
-    "б/в",
-    "стан",
-    "ідеал",
-    "ідеальний",
-    "ідеальному",
-    "гарний",
-    "терміново",
-    "торг",
-    "чохол",
-    "apple",
-    "sony",
-    "приставка",
-    "телефон",
-    "смартфон",
-    "ноутбук",
-    "оригінал",
-    "гарантія",
-    "ігрова",
-    "консоль",
-    "портативна",
-    "зарядна",
-    "станція",
-    "gb",
-    "tb",
-    "neverlock",
-    "esim",
-    "sim",
-    "black",
-    "white",
-    "blue",
-    "red",
-    "gold",
-    "pink",
-    "green",
-    "yellow",
-    "graphite",
-    "silver",
-    "midnight",
-    "starlight",
-    "space",
-    "gray",
-    "grey",
-    "desert",
-    "natural",
-    "titanium",
-    "purple",
-    "deep",
-}
-
-STORAGE_TOKEN_RE = re.compile(r"^\d+(?:gb|tb|гб|тб)?/\d+(?:gb|tb|гб|тб)$|^\d+(?:gb|tb|гб|тб)$")
-
-
-def clean_title_for_stats(title: str) -> str:
-    """Extracts canonical model tokens from an ad title for market statistics grouping."""
-    normalized = re.sub(r"[^\w\s/]", " ", title.lower())
-
-    tokens: list[str] = []
-    for raw_word in normalized.split():
-        word = raw_word.strip("/")
-        if not word or word in TITLE_NOISE_WORDS:
-            continue
-        if STORAGE_TOKEN_RE.match(word):
-            continue
-        tokens.append(word)
-        if len(tokens) == 3:
-            break
-
-    return " ".join(tokens) if tokens else title[:20]
 
 
 class DealValuator:
@@ -130,22 +69,33 @@ class DealValuator:
 
     def evaluate(self, offer: Offer) -> DealValuation | None:
         """
-        Analyzes the offer price against accumulated market data or baseline.
+        Analyzes the offer price strictly against other listings with the same canonical model_key.
         Returns valuation metrics: discount %, resale price, profit, and liquidity.
         """
         if not offer.price or offer.price <= 0:
             return None
 
-        query = clean_title_for_stats(offer.title)
-        stats = self.storage.get_market_statistics(query, currency=offer.currency)
+        model_key = extract_model_key(offer.title)
+        model_label = format_model_label(model_key)
+        offer.model_key = model_key
+        offer.model_label = model_label
 
-        market_price = None
-        if stats and stats["sample_count"] >= 3:
-            market_price = stats["median_price"]
-
-        if not market_price:
+        if not model_key:
+            offer.market_sample_count = 0
             return None
 
+        stats = self.storage.get_model_market_statistics(
+            model_key,
+            currency=offer.currency,
+            min_samples=1,
+        )
+        sample_count = stats["sample_count"] if stats else 0
+        offer.market_sample_count = sample_count
+
+        if not stats or sample_count < 3:
+            return None
+
+        market_price = stats["median_price"]
         discount_pct = round(((market_price - offer.price) / market_price) * 100, 1)
         quick_resale = round(market_price * 0.94)
         normal_resale = market_price
@@ -163,6 +113,9 @@ class DealValuator:
             verdict = "⚖️ По ринку або вище"
 
         valuation = DealValuation(
+            model_key=model_key,
+            model_label=model_label,
+            sample_count=sample_count,
             market_price=market_price,
             discount_pct=discount_pct,
             quick_resale_price=quick_resale,

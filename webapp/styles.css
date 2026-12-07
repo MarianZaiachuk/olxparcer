@@ -317,8 +317,9 @@ body {
   border-radius: 10px;
   background: var(--surface-alt);
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .deal-actions {

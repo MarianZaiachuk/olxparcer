@@ -21,7 +21,12 @@ from aiogram.types import (
 from models import Offer, SearchTarget
 from regions import UKRAINE_REGIONS
 from storage import Storage
-from valuation import DealValuator, clean_title_for_stats
+from valuation import (
+    DealValuator,
+    clean_title_for_stats,
+    extract_model_key,
+    format_model_label,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -790,12 +795,14 @@ def create_bot_router(
             await callback.answer("⚠️ Оголошення не знайдено в базі.", show_alert=True)
             return
 
-        query = clean_title_for_stats(offer["title"])
+        model_key = extract_model_key(offer["title"])
+        query = model_key or clean_title_for_stats(offer["title"])
         stats = storage.get_market_statistics(query, currency=offer.get("currency"))
 
         if not stats or stats["sample_count"] < 2:
+            display_name = format_model_label(model_key) or query
             await callback.answer(
-                f"📊 Замало даних у базі для точної оцінки '{query}'. Бот продовжує збирати статистику.",
+                f"📊 Замало даних у базі для точної оцінки '{display_name}'. Бот продовжує збирати статистику.",
                 show_alert=True,
             )
             return
@@ -810,7 +817,8 @@ def create_bot_router(
 
 
 def format_market_report(stats: dict, liquidity_label: str = "Висока ⚡ (1-3 дні)") -> str:
-    query_safe = html.escape(stats["query"])
+    header_label = format_model_label(stats.get("model_key")) or stats["query"]
+    query_safe = html.escape(header_label)
     min_p = f"{stats['min_price']:,}".replace(",", " ")
     max_p = f"{stats['max_price']:,}".replace(",", " ")
     avg_p = f"{stats['avg_price']:,}".replace(",", " ")

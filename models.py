@@ -21,6 +21,9 @@ class Offer(BaseModel):
     is_price_drop: bool = False
     old_price: int | None = None
     # Market valuation & liquidity metrics
+    model_key: str | None = None
+    model_label: str | None = None
+    market_sample_count: int = 0
     market_price: int | None = None
     discount_pct: float | None = None
     resale_price: int | None = None

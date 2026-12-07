@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from model_classifier import extract_model_key
 from models import Offer
 from regions import offer_matches_region
 
@@ -50,6 +51,7 @@ class Storage:
                     region TEXT,
                     photo_url TEXT,
                     target_name TEXT,
+                    model_key TEXT,
                     is_local INTEGER NOT NULL DEFAULT 0,
                     created_time TEXT,
                     first_seen_at TEXT NOT NULL,
@@ -63,6 +65,8 @@ class Storage:
                 cursor.execute("ALTER TABLE seen_offers ADD COLUMN photo_url TEXT")
             if "target_name" not in offer_columns:
                 cursor.execute("ALTER TABLE seen_offers ADD COLUMN target_name TEXT")
+            if "model_key" not in offer_columns:
+                cursor.execute("ALTER TABLE seen_offers ADD COLUMN model_key TEXT")
             if "is_local" not in offer_columns:
                 cursor.execute("ALTER TABLE seen_offers ADD COLUMN is_local INTEGER NOT NULL DEFAULT 0")
             if "created_time" not in offer_columns:
@@ -164,7 +168,23 @@ class Storage:
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_subscribers_active ON subscribers(is_active)"
             )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_seen_offers_model_key ON seen_offers(model_key)"
+            )
+            self._backfill_model_keys(conn)
             conn.commit()
+
+    def _backfill_model_keys(self, conn: sqlite3.Connection) -> None:
+        """Populates/updates canonical model_key on existing offers non-destructively."""
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, title, model_key FROM seen_offers")
+        updates: list[tuple[str | None, int]] = []
+        for row in cursor.fetchall():
+            expected = extract_model_key(row["title"])
+            if row["model_key"] != expected:
+                updates.append((expected, row["id"]))
+        if updates:
+            cursor.executemany("UPDATE seen_offers SET model_key = ? WHERE id = ?", updates)
 
     def _row_to_subscriber(self, row: sqlite3.Row) -> dict:
         raw_targets = row["selected_targets"]
@@ -434,6 +454,7 @@ class Storage:
         """
         now_iso = datetime.now(UTC).isoformat()
         local_flag = 1 if offer.is_local else 0
+        model_key = extract_model_key(offer.title)
 
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -445,8 +466,8 @@ class Storage:
                     """
                     INSERT INTO seen_offers (
                         id, title, price, currency, url, city, region, photo_url, target_name,
-                        is_local, created_time, first_seen_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        model_key, is_local, created_time, first_seen_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         offer.id,
@@ -458,6 +479,7 @@ class Storage:
                         offer.region,
                         offer.photo_url,
                         target_name,
+                        model_key,
                         local_flag,
                         offer.created_time,
                         now_iso,
@@ -484,6 +506,7 @@ class Storage:
                         SET price = ?, last_seen_at = ?, title = ?,
                             photo_url = COALESCE(?, photo_url),
                             target_name = COALESCE(?, target_name),
+                            model_key = ?,
                             is_local = ?,
                             created_time = COALESCE(?, created_time)
                         WHERE id = ?
@@ -494,6 +517,7 @@ class Storage:
                             offer.title,
                             offer.photo_url,
                             target_name,
+                            model_key,
                             local_flag,
                             offer.created_time,
                             offer.id,
@@ -511,6 +535,7 @@ class Storage:
                         SET price = ?, last_seen_at = ?, title = ?,
                             photo_url = COALESCE(?, photo_url),
                             target_name = COALESCE(?, target_name),
+                            model_key = ?,
                             is_local = ?,
                             created_time = COALESCE(?, created_time)
                         WHERE id = ?
@@ -521,6 +546,7 @@ class Storage:
                             offer.title,
                             offer.photo_url,
                             target_name,
+                            model_key,
                             local_flag,
                             offer.created_time,
                             offer.id,
@@ -535,11 +561,12 @@ class Storage:
                 SET last_seen_at = ?,
                     photo_url = COALESCE(?, photo_url),
                     target_name = COALESCE(?, target_name),
+                    model_key = ?,
                     is_local = ?,
                     created_time = COALESCE(?, created_time)
                 WHERE id = ?
                 """,
-                (now_iso, offer.photo_url, target_name, local_flag, offer.created_time, offer.id),
+                (now_iso, offer.photo_url, target_name, model_key, local_flag, offer.created_time, offer.id),
             )
             conn.commit()
             return False, None
@@ -709,20 +736,82 @@ class Storage:
                 )
             return [dict(row) for row in cursor.fetchall()]
 
+    @staticmethod
+    def _build_currency_filter(currency: str | None) -> tuple[str, list[str]]:
+        if currency in (None, "UAH", "грн"):
+            return "(currency IS NULL OR currency IN ('UAH', 'грн'))", []
+        return "currency = ?", [currency]
+
+    @staticmethod
+    def _compute_price_stats(prices: list[int], query: str, model_key: str | None) -> dict:
+        count = len(prices)
+        min_price = prices[0]
+        max_price = prices[-1]
+        avg_price = round(sum(prices) / count)
+        median_price = round(statistics.median(prices))
+        target_buy_price = round(median_price * 0.82)
+        est_margin = max(0, median_price - target_buy_price)
+        return {
+            "query": query,
+            "model_key": model_key,
+            "sample_count": count,
+            "min_price": min_price,
+            "max_price": max_price,
+            "avg_price": avg_price,
+            "median_price": median_price,
+            "target_buy_price": target_buy_price,
+            "estimated_margin": est_margin,
+        }
+
+    def get_model_market_statistics(
+        self,
+        model_key: str,
+        currency: str | None = "UAH",
+        min_samples: int = 2,
+    ) -> dict | None:
+        """Computes exact market statistics grouped by canonical model_key."""
+        if not model_key:
+            return None
+
+        currency_clause, currency_params = self._build_currency_filter(currency)
+        sql = f"""
+            SELECT price FROM seen_offers
+            WHERE price IS NOT NULL AND price > 100 AND {currency_clause} AND model_key = ?
+            ORDER BY price ASC
+        """
+        params: list[object] = [*currency_params, model_key]
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
+
+        prices = [row["price"] for row in rows]
+        if len(prices) < min_samples:
+            return None
+
+        return self._compute_price_stats(prices, query=model_key, model_key=model_key)
+
     def get_market_statistics(self, query: str, currency: str | None = "UAH") -> dict | None:
-        """Computes market statistics across all seen offers matching search keywords."""
-        words = [w.strip().lower() for w in query.split() if len(w.strip()) >= 2]
+        """Computes market statistics using exact model_key when recognized, or keyword search for generic queries."""
+        canonical = extract_model_key(query)
+        if canonical is not None:
+            stats = self.get_model_market_statistics(canonical, currency=currency, min_samples=2)
+            if stats is not None:
+                stats["query"] = query
+            return stats
+
+        words = [
+            w.strip().lower()
+            for w in query.split()
+            if len(w.strip()) >= 2 or w.strip().isdigit()
+        ]
         if not words:
             return None
 
         clauses = " AND ".join(["ulower(title) LIKE ?" for _ in words])
-        params: list[str] = [f"%{w}%" for w in words]
-
-        if currency in (None, "UAH", "грн"):
-            currency_clause = "(currency IS NULL OR currency IN ('UAH', 'грн'))"
-        else:
-            currency_clause = "currency = ?"
-            params.append(currency)
+        currency_clause, currency_params = self._build_currency_filter(currency)
+        params: list[object] = [*currency_params, *[f"%{w}%" for w in words]]
 
         sql = f"""
             SELECT price FROM seen_offers
@@ -736,27 +825,10 @@ class Storage:
             rows = cursor.fetchall()
 
         prices = [row["price"] for row in rows]
-        count = len(prices)
-        if count < 2:
+        if len(prices) < 2:
             return None
 
-        min_price = prices[0]
-        max_price = prices[-1]
-        avg_price = round(sum(prices) / count)
-        median_price = round(statistics.median(prices))
-        target_buy_price = round(median_price * 0.82)
-        est_margin = max(0, median_price - target_buy_price)
-
-        return {
-            "query": query,
-            "sample_count": count,
-            "min_price": min_price,
-            "max_price": max_price,
-            "avg_price": avg_price,
-            "median_price": median_price,
-            "target_buy_price": target_buy_price,
-            "estimated_margin": est_margin,
-        }
+        return self._compute_price_stats(prices, query=query, model_key=None)
 
     def get_stats(self, chat_id: int | None = None) -> dict[str, int]:
         """Returns statistics about tracked offers and subscribers."""

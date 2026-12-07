@@ -93,7 +93,13 @@ class TelegramNotifier:
                 lines.append(f"<b>{offer.deal_verdict}</b>")
 
             sign = "-" if offer.discount_pct > 0 else "+"
-            lines.append(f"📊 Оцінка ринку: ~<b>{self._format_price(offer.market_price, offer.currency)}</b>")
+            if offer.model_label and offer.market_sample_count:
+                safe_model = html.escape(offer.model_label)
+                lines.append(
+                    f"📊 Оцінка ринку ({safe_model}, {offer.market_sample_count} шт.): ~<b>{self._format_price(offer.market_price, offer.currency)}</b>"
+                )
+            else:
+                lines.append(f"📊 Оцінка ринку: ~<b>{self._format_price(offer.market_price, offer.currency)}</b>")
             lines.append(f"📉 Різниця з ринком: <b>{sign}{abs(offer.discount_pct)}%</b>")
 
             if offer.resale_price:
